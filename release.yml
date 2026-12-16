@@ -1,0 +1,74 @@
+name: Release 股市看盤168 (twstock.koplugin)
+
+on:
+  release:
+    types: [published]
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.9.0; leave empty to auto-read from _meta.lua)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Package twstock.koplugin.zip
+        run: |
+          rm -f twstock.koplugin.zip
+          zip -r twstock.koplugin.zip twstock.koplugin \
+            -x "*/.DS_Store" "*/__MACOSX/*" "*/.git*"
+          unzip -t twstock.koplugin.zip
+
+      - name: Attach zip to Release (conflict-free with GitHub Web UI)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${EVENT_TAG:-${INPUT_TAG}}"
+          if [ -z "$TAG" ] && [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          fi
+          if [ -z "$TAG" ]; then
+            META_VER="$(sed -n 's/.*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' twstock.koplugin/_meta.lua | head -n 1)"
+            if [ -n "$META_VER" ]; then
+              TAG="v${META_VER#v}"
+            fi
+          fi
+          if [ -z "$TAG" ]; then
+            TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No release tag found. Please specify a tag input or set version in twstock.koplugin/_meta.lua."
+            exit 1
+          fi
+
+          echo "Using release tag: $TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists (e.g. created on GitHub Web UI). Updating asset..."
+            gh release upload "$TAG" twstock.koplugin.zip --clobber
+          else
+            echo "Creating Release $TAG and attaching twstock.koplugin.zip..."
+            gh release create "$TAG" twstock.koplugin.zip --target "${GITHUB_SHA}" --title "$TAG" --generate-notes \
+              || gh release upload "$TAG" twstock.koplugin.zip --clobber
+          fi
