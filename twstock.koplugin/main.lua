@@ -29,6 +29,8 @@ local TwStock = WidgetContainer:extend{
 TwStock.NUM_PAGES = 8
 TwStock.DEFAULT_BACKUP_PATH = "/.settings/stock168_backup.json"
 TwStock.DEFAULT_EXCEL_PATH = "/.settings/stock168_backup.xlsx"
+TwStock.DEFAULT_NEWS_SOURCES_PATH = "/.settings/stock168_news_sources.json"
+TwStock.DEFAULT_NEWS_EXCEL_PATH = "/.settings/stock168_news_sources.xlsx"
 
 local function copyItem(item)
     if type(item) ~= "table" or not item.code then return nil end
@@ -104,6 +106,7 @@ function TwStock:init()
     if type(saved_hours) == "table" then
         TwseApi.setCustomMarketHours(saved_hours)
     end
+    self:loadPersistedNewsSources()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
 end
@@ -766,6 +769,7 @@ function TwStock:buildBackupPayload()
         custom_sectors = self:getCustomCatalogSectors(),
         custom_indices = GlobalCatalog.cloneIndices(GlobalCatalog.INDICES),
         custom_market_hours = TwseApi.getCustomMarketHoursMap(),
+        custom_news_sources = TwseApi.getNewsSources(),
         alerts = self:getAlerts(),
         peer_display_mode = self:getPeerDisplayMode(),
         refresh_mode = self:getRefreshMode(),
@@ -807,6 +811,9 @@ function TwStock:applyBackupPayload(data)
     if type(data.custom_market_hours) == "table" then
         TwseApi.setCustomMarketHours(data.custom_market_hours)
         self.settings:saveSetting("custom_market_hours", TwseApi.getCustomMarketHoursMap())
+    end
+    if type(data.custom_news_sources) == "table" and #data.custom_news_sources > 0 then
+        self:saveNewsSourcesToJson(data.custom_news_sources)
     end
 
     if type(data.pages) == "table" and #data.pages > 0 then
@@ -1636,6 +1643,380 @@ function TwStock:buildMarketHoursSubMenu()
 end
 
 --------------------------------------------------------------------------------
+-- Configurable News Sources Manager (.xlsx Excel <-> /.settings/stock168_news_sources.json)
+--------------------------------------------------------------------------------
+
+function TwStock:getNewsSourcesJsonPath()
+    local p = self.settings:readSetting("news_sources_path")
+    if type(p) == "string" and p ~= "" then
+        return p
+    end
+    return self.DEFAULT_NEWS_SOURCES_PATH
+end
+
+function TwStock:setNewsSourcesJsonPath(path_str)
+    if type(path_str) ~= "string" then return end
+    local trimmed = path_str:gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed == "" then trimmed = self.DEFAULT_NEWS_SOURCES_PATH end
+    self.settings:saveSetting("news_sources_path", trimmed)
+    self.settings:flush()
+end
+
+function TwStock:getNewsSourcesXlsxPath()
+    local p = self.settings:readSetting("news_excel_path")
+    if type(p) == "string" and p ~= "" then
+        return p
+    end
+    local json_p = self:getNewsSourcesJsonPath()
+    local stem = json_p:gsub("%.json$", ""):gsub("%.JSON$", "")
+    if stem ~= "" then
+        return stem .. ".xlsx"
+    end
+    return self.DEFAULT_NEWS_EXCEL_PATH
+end
+
+function TwStock:setNewsSourcesXlsxPath(path_str)
+    if type(path_str) ~= "string" then return end
+    local trimmed = path_str:gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed == "" then
+        self.settings:delSetting("news_excel_path")
+    else
+        self.settings:saveSetting("news_excel_path", trimmed)
+    end
+    self.settings:flush()
+end
+
+function TwStock:normalizeNewsXlsxSavePath(raw_path)
+    local json_p = self:getNewsSourcesJsonPath()
+    local base_name = (json_p:match("([^/]+)$") or "stock168_news_sources.json"):gsub("%.json$", ""):gsub("%.JSON$", "")
+    if base_name == "" then base_name = "stock168_news_sources" end
+
+    local p = (type(raw_path) == "string") and raw_path:gsub("^%s+", ""):gsub("%s+$", "") or ""
+    if p == "" then
+        local dir = json_p:match("^(.+)/[^/]+$") or "/.settings"
+        return dir .. "/" .. base_name .. ".xlsx"
+    end
+    if p:sub(-1, -1) == "/" then
+        return p .. base_name .. ".xlsx"
+    end
+    local fs_check = self:resolveBackupPath(p)
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if ok_lfs and lfs and lfs.attributes and lfs.attributes(fs_check, "mode") == "directory" then
+        return p .. "/" .. base_name .. ".xlsx"
+    end
+    if not p:lower():match("%.xlsx$") then
+        p = p:gsub("%.xls$", ""):gsub("%.XLS$", ""):gsub("%.json$", ""):gsub("%.JSON$", "") .. ".xlsx"
+    end
+    return p
+end
+
+--- Load persisted news sources from /.settings/stock168_news_sources.json (or settings fallback).
+function TwStock:loadPersistedNewsSources()
+    local fs_path = self:resolveBackupPath(self:getNewsSourcesJsonPath())
+    local f = io.open(fs_path, "rb")
+    if f then
+        local raw = f:read("*a")
+        f:close()
+        if raw and raw ~= "" then
+            local decoded = TwseApi._decodeJson(raw)
+            local list = type(decoded) == "table" and (decoded.news_sources or decoded.sources or (#decoded > 0 and decoded or nil)) or nil
+            if type(list) == "table" and #list > 0 then
+                TwseApi.setCustomNewsSources(list)
+                return true
+            end
+        end
+    end
+    local saved = self.settings:readSetting("custom_news_sources")
+    if type(saved) == "table" and #saved > 0 then
+        TwseApi.setCustomNewsSources(saved)
+        return true
+    end
+    return false
+end
+
+--- Save normalized news sources list to /.settings/stock168_news_sources.json and activate immediately.
+function TwStock:saveNewsSourcesToJson(list)
+    local normalized = TwseApi.setCustomNewsSources(list)
+    self.settings:saveSetting("custom_news_sources", normalized)
+    self.settings:flush()
+
+    local display_path = self:getNewsSourcesJsonPath()
+    local fs_path = self:resolveBackupPath(display_path)
+    ensureParentDir(fs_path)
+    local payload = {
+        app = "股市看盤168",
+        schema_version = 1,
+        updated_at = TwseApi.formatTaiwanClockSec(),
+        news_sources = normalized,
+    }
+    local encoded, err = TwseApi._encodeJson(payload)
+    if not encoded then
+        return false, err or "新聞來源 JSON 編碼失敗"
+    end
+    local wf, werr = io.open(fs_path, "wb")
+    if not wf then
+        return false, "無法寫入 " .. tostring(display_path) .. "：" .. tostring(werr)
+    end
+    wf:write(encoded)
+    wf:close()
+    return true, display_path
+end
+
+--- Export current news sources to a human-friendly standard Excel (.xlsx) workbook for phone/PC editing.
+function TwStock:exportNewsSourcesXlsxTemplate(target_xlsx_path)
+    local sources = TwseApi.getNewsSources()
+    local xlsx_display = self:normalizeNewsXlsxSavePath(target_xlsx_path)
+    local xlsx_fs = self:resolveBackupPath(xlsx_display)
+    ensureParentDir(xlsx_fs)
+
+    local xlsx_bytes, enc_err = ExcelCodec.encodeNewsSourcesToXlsx(sources)
+    if not xlsx_bytes then
+        return false, enc_err or "新聞來源 .xlsx 範本產生失敗"
+    end
+    local wf, werr = io.open(xlsx_fs, "wb")
+    if not wf then
+        return false, "無法寫入 .xlsx 範本：" .. tostring(werr)
+    end
+    wf:write(xlsx_bytes)
+    wf:close()
+    self:setNewsSourcesXlsxPath(xlsx_display)
+    return true, xlsx_display
+end
+
+--- Import user-edited .xlsx (or .json), validate strictly, convert in background to /.settings/stock168_news_sources.json, and apply immediately.
+function TwStock:importNewsSourcesAndSaveJson(source_path)
+    local display_path = (type(source_path) == "string" and source_path ~= "")
+        and source_path or self:getNewsSourcesXlsxPath()
+    local fs_path = self:resolveBackupPath(display_path)
+
+    local list, summary_or_err
+    if display_path:lower():match("%.json$") then
+        local f, ferr = io.open(fs_path, "rb")
+        if not f then
+            return false, "找不到檔案：" .. tostring(display_path) .. "\n(" .. tostring(ferr or "") .. ")"
+        end
+        local raw = f:read("*a")
+        f:close()
+        local decoded, derr = TwseApi._decodeJson(raw or "")
+        local arr = type(decoded) == "table" and (decoded.news_sources or decoded.sources or (#decoded > 0 and decoded or nil)) or nil
+        if type(arr) ~= "table" or #arr == 0 then
+            return false, derr or "JSON 檔內無有效新聞來源資料"
+        end
+        list = arr
+        summary_or_err = string.format("共 %d 筆新聞來源", #arr)
+    else
+        list, summary_or_err = ExcelCodec.importNewsSourcesExcel(fs_path)
+        if not list then
+            return false, summary_or_err
+        end
+    end
+
+    local ok_save, saved_path = self:saveNewsSourcesToJson(list)
+    if not ok_save then
+        return false, saved_path
+    end
+    return true, string.format("新聞來源匯入成功（%s）！\n已自動轉存並套用至：\n%s", tostring(summary_or_err), tostring(saved_path))
+end
+
+function TwStock:resetNewsSourcesToDefault()
+    self.settings:delSetting("custom_news_sources")
+    self.settings:flush()
+    return self:saveNewsSourcesToJson(TwseApi.DEFAULT_NEWS_SOURCES)
+end
+
+function TwStock:openNewsSourcesJsonPathDialog(on_done, initial_path)
+    local dialog
+    local start_val = (type(initial_path) == "string") and initial_path or self:getNewsSourcesJsonPath()
+    dialog = InputDialog:new{
+        title = "新聞來源 JSON 儲存檔名",
+        description = "系統會將匯入的 .xlsx 自動轉存於此 .json 路徑：",
+        input = start_val,
+        buttons = {
+            {
+                {
+                    text = "透過檔案管理員選擇",
+                    callback = function()
+                        local cur = (dialog:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dialog)
+                        self:openFileManagerChooser({
+                            title = "選擇資料夾或 .json 檔案",
+                            start_path = cur ~= "" and cur or start_val,
+                            select_directory = true,
+                            select_file = true,
+                            show_files = true,
+                            file_filter = function(filename)
+                                return (filename or ""):lower():match("%.json$") ~= nil
+                            end,
+                        }, function(picked_path)
+                            local chosen = self:shortenDisplayPath(picked_path)
+                            local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+                            if ok_lfs and lfs and lfs.attributes and lfs.attributes(self:resolveBackupPath(chosen), "mode") == "directory" then
+                                chosen = chosen:gsub("/+$", "") .. "/stock168_news_sources.json"
+                            end
+                            self:openNewsSourcesJsonPathDialog(on_done, chosen)
+                        end, function()
+                            self:openNewsSourcesJsonPathDialog(on_done, cur)
+                        end)
+                    end,
+                },
+            },
+            {
+                {
+                    text = "取消",
+                    id = "close",
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = "儲存",
+                    is_enter_default = true,
+                    callback = function()
+                        local p = (dialog:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dialog)
+                        self:setNewsSourcesJsonPath(p ~= "" and p or self.DEFAULT_NEWS_SOURCES_PATH)
+                        if on_done then on_done() end
+                        UIManager:show(InfoMessage:new{
+                            text = "新聞來源儲存路徑已設為：\n" .. self:getNewsSourcesJsonPath(),
+                            timeout = 2.5,
+                        })
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function TwStock:openDownloadNewsXlsxDialog(on_done, initial_path)
+    local dialog
+    local start_val = (type(initial_path) == "string") and initial_path or self:getNewsSourcesXlsxPath()
+    dialog = InputDialog:new{
+        title = "下載新聞來源 .xlsx 範本",
+        description = "匯出為標準 Excel (.xlsx) 以便在手機／電腦修改網址、順序或新增 RSS 來源（僅指定資料夾將自動沿用 .json 主檔名）：",
+        input = start_val,
+        buttons = {
+            {
+                {
+                    text = "透過檔案管理員選擇儲存位置",
+                    callback = function()
+                        local cur = (dialog:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dialog)
+                        self:openFileManagerChooser({
+                            title = "選擇 .xlsx 儲存資料夾或檔案",
+                            start_path = cur ~= "" and cur or start_val,
+                            select_directory = true,
+                            select_file = true,
+                            show_files = true,
+                            file_filter = function(filename)
+                                return (filename or ""):lower():match("%.xlsx$") ~= nil
+                            end,
+                        }, function(picked_path)
+                            local chosen = self:normalizeNewsXlsxSavePath(self:shortenDisplayPath(picked_path))
+                            self:openDownloadNewsXlsxDialog(on_done, chosen)
+                        end, function()
+                            self:openDownloadNewsXlsxDialog(on_done, cur)
+                        end)
+                    end,
+                },
+            },
+            {
+                {
+                    text = "取消",
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                        if on_done then on_done(false) end
+                    end,
+                },
+                {
+                    text = "匯出 .xlsx 範本",
+                    is_enter_default = true,
+                    callback = function()
+                        local p = (dialog:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dialog)
+                        local ok, res = self:exportNewsSourcesXlsxTemplate(p)
+                        UIManager:show(InfoMessage:new{
+                            text = ok and ("已匯出新聞來源 .xlsx 範本至：\n" .. tostring(res) .. "\n\n於手機或電腦用 Excel／Google 試算表修改後，再點「匯入還原」即自動轉存為 .json 並套用。")
+                                or ("匯出失敗：" .. tostring(res)),
+                            timeout = 5,
+                        })
+                        if on_done then on_done(ok) end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function TwStock:openImportNewsSourcesDialog(on_done, initial_path)
+    local dialog
+    local start_val = (type(initial_path) == "string") and initial_path or self:getNewsSourcesXlsxPath()
+    dialog = InputDialog:new{
+        title = "匯入新聞來源（.xlsx／.json）",
+        description = "選擇修改後的 .xlsx（或 .json），格式檢查通過後自動轉成並覆寫 " .. self:getNewsSourcesJsonPath() .. "：",
+        input = start_val,
+        buttons = {
+            {
+                {
+                    text = "透過檔案管理員選擇 .xlsx／.json",
+                    callback = function()
+                        local cur = (dialog:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dialog)
+                        self:openFileManagerChooser({
+                            title = "選擇新聞來源 .xlsx 或 .json 檔案",
+                            start_path = cur ~= "" and cur or start_val,
+                            select_directory = false,
+                            select_file = true,
+                            show_files = true,
+                            file_filter = function(filename)
+                                local low = (filename or ""):lower()
+                                return low:match("%.xlsx$") ~= nil or low:match("%.json$") ~= nil
+                            end,
+                        }, function(picked_path)
+                            local chosen = self:shortenDisplayPath(picked_path)
+                            self:openImportNewsSourcesDialog(on_done, chosen)
+                        end, function()
+                            self:openImportNewsSourcesDialog(on_done, cur)
+                        end)
+                    end,
+                },
+            },
+            {
+                {
+                    text = "取消",
+                    id = "close",
+                    callback = function()
+                        UIManager:close(dialog)
+                        if on_done then on_done(false) end
+                    end,
+                },
+                {
+                    text = "檢查並匯入套用",
+                    is_enter_default = true,
+                    callback = function()
+                        local p = (dialog:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dialog)
+                        if p ~= "" and p:lower():match("%.xlsx$") then
+                            self:setNewsSourcesXlsxPath(self:shortenDisplayPath(p))
+                        end
+                        local ok, res = self:importNewsSourcesAndSaveJson(p ~= "" and p or self:getNewsSourcesXlsxPath())
+                        UIManager:show(InfoMessage:new{
+                            text = ok and tostring(res) or ("匯入失敗：\n" .. tostring(res)),
+                            timeout = 4.5,
+                        })
+                        if on_done then on_done(ok) end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+--------------------------------------------------------------------------------
 -- Fast Persistent Quote Cache (instant 大盤總覽 / 自選個股 first paint)
 --------------------------------------------------------------------------------
 
@@ -1859,6 +2240,57 @@ function TwStock:addToMainMenu(menu_items)
                 sub_item_table_func = function()
                     return self:buildMarketHoursSubMenu()
                 end,
+            },
+            {
+                text = _("更新新聞來源清單"),
+                sub_item_table = {
+                    {
+                        text_func = function()
+                            return "檔名：" .. self:getNewsSourcesJsonPath()
+                        end,
+                        keep_menu_open = true,
+                        callback = function(touchmenu_instance)
+                            self:openNewsSourcesJsonPathDialog(function()
+                                if touchmenu_instance and touchmenu_instance.updateItems then
+                                    touchmenu_instance:updateItems()
+                                end
+                            end)
+                        end,
+                    },
+                    {
+                        text = _("下載.xlsx範本"),
+                        keep_menu_open = true,
+                        callback = function()
+                            self:openDownloadNewsXlsxDialog()
+                        end,
+                    },
+                    {
+                        text = _("匯入還原"),
+                        keep_menu_open = true,
+                        callback = function(touchmenu_instance)
+                            self:openImportNewsSourcesDialog(function()
+                                if touchmenu_instance and touchmenu_instance.updateItems then
+                                    touchmenu_instance:updateItems()
+                                end
+                            end)
+                        end,
+                    },
+                    {
+                        text = _("還原預設清單"),
+                        keep_menu_open = true,
+                        callback = function(touchmenu_instance)
+                            local ok, res = self:resetNewsSourcesToDefault()
+                            if touchmenu_instance and touchmenu_instance.updateItems then
+                                touchmenu_instance:updateItems()
+                            end
+                            UIManager:show(InfoMessage:new{
+                                text = ok and ("已還原為預設新聞來源清單，並同步更新至：\n" .. tostring(res))
+                                    or ("還原失敗：" .. tostring(res)),
+                                timeout = 3,
+                            })
+                        end,
+                    },
+                },
             },
         },
     }

@@ -209,7 +209,7 @@ function StockDetail:cancelTask(slot)
 end
 
 function StockDetail:cancelAllTasks()
-    for _, slot in ipairs({ "chart", "kline", "news" }) do
+    for _, slot in ipairs({ "chart", "kline", "news", "article" }) do
         self:cancelTask(slot)
     end
 end
@@ -442,22 +442,91 @@ function StockDetail:switchKlineTimeframe(ktf)
     self:loadKline(false)
 end
 
-function StockDetail:openNewsReader(item)
-    if not item then return end
-    local lines = {
-        item.title or "",
-        "",
-        string.format("來源：%s　時間：%s", item.source or "--", item.pub_str or "--"),
-    }
-    if item.summary and item.summary ~= "" and item.summary ~= item.title then
-        table.insert(lines, "")
-        table.insert(lines, item.summary)
+function StockDetail:showArticleModal(item, body_text)
+    if self._closed or not item then return end
+    local meta_line = string.format("來源：%s　時間：%s", item.source or "--", item.pub_str or "--")
+    local content_lines = { meta_line }
+    if body_text and body_text ~= "" and body_text ~= item.title then
+        content_lines[#content_lines + 1] = ""
+        content_lines[#content_lines + 1] = body_text
+    else
+        content_lines[#content_lines + 1] = ""
+        content_lines[#content_lines + 1] = "（此則新聞暫無內文）"
     end
-    UIManager:nextTick(function()
+    local full_body = table.concat(content_lines, "\n")
+
+    local ok_tv, TextViewer = pcall(require, "ui/widget/textviewer")
+    if ok_tv and TextViewer then
+        UIManager:show(TextViewer:new{
+            title = item.title or "財經新聞",
+            text = full_body,
+            width = math.floor(Screen:getWidth() * 0.92),
+            height = math.floor(Screen:getHeight() * 0.84),
+        })
+    else
         UIManager:show(InfoMessage:new{
-            text = table.concat(lines, "\n"),
+            text = (item.title or "") .. "\n\n" .. full_body,
             show_icon = false,
         })
+    end
+end
+
+function StockDetail:openNewsReader(item)
+    if not item or self._closed then return end
+
+    -- If full article or rich summary is already loaded, show immediately in scrollable TextViewer
+    if item.summary and item.summary ~= "" and item.summary ~= item.title then
+        UIManager:nextTick(function()
+            self:showArticleModal(item, item.summary)
+        end)
+        return
+    end
+
+    -- On-demand non-blocking full article fetch (e.g. MoneyDJ newsviewer.aspx)
+    local url = item.url or ""
+    if (item.has_full_article or url:lower():find("moneydj%.com")) and url ~= "" then
+        local cached_article = TwseApi._article_cache and TwseApi._article_cache[url]
+        if cached_article and cached_article.text and cached_article.text ~= "" then
+            item.summary = cached_article.text
+            UIManager:nextTick(function()
+                self:showArticleModal(item, item.summary)
+            end)
+            return
+        end
+
+        self:cancelTask("article")
+        local gen = self._task_gen["article"]
+        local loading_msg = InfoMessage:new{
+            text = "載入完整新聞內文中…",
+            show_icon = false,
+        }
+        UIManager:show(loading_msg)
+
+        local tag = item.article_tag
+        self._tasks["article"] = AsyncTask.run(function()
+            local txt, err = TwseApi.fetchNewsArticle(url, tag)
+            return { text = txt, err = err }
+        end, function(res, task_err)
+            UIManager:close(loading_msg)
+            if self._closed or gen ~= self._task_gen["article"] then return end
+            self._tasks["article"] = nil
+            local txt = type(res) == "table" and res.text or nil
+            if txt and txt ~= "" then
+                item.summary = txt
+                if TwseApi._article_cache then
+                    TwseApi._article_cache[url] = { fetched_at = os.time(), text = txt }
+                end
+                self:showArticleModal(item, txt)
+            else
+                local err_msg = (type(res) == "table" and res.err) or task_err or "無法載入新聞內文"
+                self:showArticleModal(item, "無法取得完整內文：" .. tostring(err_msg))
+            end
+        end)
+        return
+    end
+
+    UIManager:nextTick(function()
+        self:showArticleModal(item, item.summary)
     end)
 end
 
@@ -992,7 +1061,7 @@ function StockDetail:buildNewsCard(content_w)
     elseif self.news_items and #self.news_items > 0 then
         children[#children + 1] = VerticalSpan:new{ width = Screen:scaleBySize(4) }
         children[#children + 1] = TextWidget:new{
-            text = "點選任一標題可閱讀摘要內容：",
+            text = "點選任一標題可閱讀完整新聞內容：",
             face = Font:getFace("cfont", 12),
             fgcolor = Blitbuffer.COLOR_DARK_GRAY,
             max_width = inner_w,

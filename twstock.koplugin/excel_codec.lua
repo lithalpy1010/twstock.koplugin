@@ -513,41 +513,102 @@ local function buildBackupSheetsData(payload)
     }
 end
 
---- Encode backup payload table into a genuine standard OOXML `.xlsx` ZIP binary string.
-function ExcelCodec.encodeBackupToXlsx(payload)
-    if type(payload) ~= "table" then
-        return nil, "無效的設定資料"
+local NEWS_SCOPE_TO_ZH = {
+    index_TW = "台股大盤",
+    index_US = "美股大盤",
+    index_CN = "陸港大盤",
+    index_JP = "日股大盤",
+    index_KR = "韓股大盤",
+    index_OTHER = "其他大盤",
+    stock_TW = "台股個股",
+    stock_GLOBAL = "國際個股",
+}
+
+local NEWS_ZH_TO_SCOPE = {
+    ["台股大盤"] = "index_TW", ["台灣大盤"] = "index_TW", ["index_TW"] = "index_TW",
+    ["美股大盤"] = "index_US", ["美國大盤"] = "index_US", ["index_US"] = "index_US",
+    ["陸港大盤"] = "index_CN", ["陸股大盤"] = "index_CN", ["中港大盤"] = "index_CN", ["index_CN"] = "index_CN",
+    ["日股大盤"] = "index_JP", ["日本大盤"] = "index_JP", ["index_JP"] = "index_JP",
+    ["韓股大盤"] = "index_KR", ["韓國大盤"] = "index_KR", ["index_KR"] = "index_KR",
+    ["其他大盤"] = "index_OTHER", ["歐股大盤"] = "index_OTHER", ["全球大盤"] = "index_OTHER", ["index_OTHER"] = "index_OTHER",
+    ["台股個股"] = "stock_TW", ["台灣個股"] = "stock_TW", ["stock_TW"] = "stock_TW",
+    ["國際個股"] = "stock_GLOBAL", ["海外個股"] = "stock_GLOBAL", ["外國個股"] = "stock_GLOBAL", ["stock_GLOBAL"] = "stock_GLOBAL",
+}
+
+local NEWS_DRIVER_VALID = {
+    moneydj_search = true,
+    cnyes_category = true,
+    cnyes_search = true,
+    rss = true,
+}
+
+local function buildNewsSourcesSheetRows(sources)
+    local rows = {
+        { "啟用", "適用範圍", "優先順序", "來源名稱", "解析類型", "清單網址範本", "內文區塊標籤", "備註說明" },
+    }
+    for idx, s in ipairs(sources or {}) do
+        rows[#rows + 1] = {
+            (s.enabled == false) and "否" or "是",
+            NEWS_SCOPE_TO_ZH[s.scope] or tostring(s.scope or "台股個股"),
+            tonumber(s.priority) or idx,
+            tostring(s.name or ""),
+            tostring(s.driver or "rss"),
+            tostring(s.url_template or ""),
+            tostring(s.article_tag or ""),
+            tostring(s.note or ""),
+        }
     end
+    return rows
+end
 
-    local sheet_defs = buildBackupSheetsData(payload)
+local function buildNewsGuideSheetRows()
+    return {
+        { "欄位名稱", "填寫說明與範例" },
+        { "啟用", "填「是」啟用、「否」停用（也接受 Y / N / true / false / 1 / 0）" },
+        { "適用範圍", "可填：台股大盤、美股大盤、陸港大盤、日股大盤、韓股大盤、其他大盤、台股個股、國際個股" },
+        { "優先順序", "數字越小越優先（1, 2, 3…）；個股來源若第 1 順位不足 3 則，會自動由下一順位補齊" },
+        { "來源名稱", "顯示在新聞清單上的媒體名稱（例如：MoneyDJ理財網、鉅亨網、Yahoo奇摩股市、經濟日報）" },
+        { "解析類型", "可填：moneydj_search（MoneyDJ搜尋）、cnyes_category（鉅亨網分類）、cnyes_search（鉅亨網搜尋）、rss（通用RSS，任何財經站RSS皆適用）" },
+        { "清單網址範本", "必須為 http:// 或 https:// 開頭，可使用變數：{query}=搜尋關鍵字、{code}=股票代號、{name}=股票中文名、{limit}=抓幾則" },
+        { "內文區塊標籤", "選填。點標題抓全文時擷取的 HTML 標籤（例如 article）；鉅亨網自帶全文可留空" },
+        { "操作流程", "1. 在手機或電腦修改「新聞來源」分頁後存檔 (.xlsx)  2. 傳回 Kindle  3. 於 KOReader 選單按「更新新聞來源清單 → 匯入還原」即自動轉成 .json 並立即生效" },
+    }
+end
 
-    local content_types = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-        .. '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
-        .. ' <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
-        .. ' <Default Extension="xml" ContentType="application/xml"/>\n'
-        .. ' <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>\n'
-        .. ' <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>\n'
-        .. ' <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>\n'
-        .. ' <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>\n'
-        .. ' <Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>\n'
-        .. ' <Override PartName="/xl/worksheets/sheet4.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>\n'
-        .. '</Types>\n'
-
-    local root_rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-        .. '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
-        .. ' <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>\n'
-        .. '</Relationships>\n'
-
+local function packWorkbookXlsx(sheet_defs)
+    local ct_overrides = {
+        ' <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>\n',
+        ' <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>\n',
+    }
     local wb_sheets = {}
     local wb_rels = {}
     for i, sd in ipairs(sheet_defs) do
+        ct_overrides[#ct_overrides + 1] = string.format(
+            ' <Override PartName="/xl/worksheets/sheet%d.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>\n',
+            i
+        )
         wb_sheets[#wb_sheets + 1] = string.format('  <sheet name="%s" sheetId="%d" r:id="rId%d"/>\n', xmlEscape(sd.name), i, i)
         wb_rels[#wb_rels + 1] = string.format(
             ' <Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet%d.xml"/>\n',
             i, i
         )
     end
-    wb_rels[#wb_rels + 1] = ' <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>\n'
+    wb_rels[#wb_rels + 1] = string.format(
+        ' <Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>\n',
+        #sheet_defs + 1
+    )
+
+    local content_types = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        .. '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+        .. ' <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+        .. ' <Default Extension="xml" ContentType="application/xml"/>\n'
+        .. table.concat(ct_overrides)
+        .. '</Types>\n'
+
+    local root_rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        .. '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+        .. ' <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>\n'
+        .. '</Relationships>\n'
 
     local workbook_xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
         .. '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
@@ -598,6 +659,43 @@ function ExcelCodec.encodeBackupToXlsx(payload)
     end
 
     return packZipStore(zip_entries), nil
+end
+
+--- Encode backup payload table into a genuine standard OOXML `.xlsx` ZIP binary string.
+function ExcelCodec.encodeBackupToXlsx(payload)
+    if type(payload) ~= "table" then
+        return nil, "無效的設定資料"
+    end
+
+    local sheet_defs = buildBackupSheetsData(payload)
+    if type(payload.custom_news_sources) == "table" and #payload.custom_news_sources > 0 then
+        sheet_defs[#sheet_defs + 1] = {
+            name = "新聞來源",
+            rows = buildNewsSourcesSheetRows(payload.custom_news_sources),
+            widths = { 8, 12, 10, 16, 16, 62, 14, 34 },
+        }
+    end
+    return packWorkbookXlsx(sheet_defs)
+end
+
+--- Encode news sources table into a dedicated human-friendly OOXML `.xlsx` workbook (新聞來源 + 填寫說明).
+function ExcelCodec.encodeNewsSourcesToXlsx(sources)
+    if type(sources) ~= "table" or #sources == 0 then
+        return nil, "無新聞來源資料可匯出"
+    end
+    local sheet_defs = {
+        {
+            name = "新聞來源",
+            rows = buildNewsSourcesSheetRows(sources),
+            widths = { 8, 12, 10, 16, 16, 62, 14, 34 },
+        },
+        {
+            name = "填寫說明",
+            rows = buildNewsGuideSheetRows(),
+            widths = { 16, 76 },
+        },
+    }
+    return packWorkbookXlsx(sheet_defs)
 end
 
 -- Keep backward-compatible alias
@@ -722,6 +820,88 @@ end
 --------------------------------------------------------------------------------
 -- Strict Validation & Conversion: Parsed Worksheets -> stock168_backup.json payload
 --------------------------------------------------------------------------------
+
+local function parseEnabledFlag(raw)
+    local v = trim(raw):lower()
+    if v == "" or v == "是" or v == "y" or v == "yes" or v == "true" or v == "1" or v == "開" or v == "啟用" then
+        return true, true
+    elseif v == "否" or v == "n" or v == "no" or v == "false" or v == "0" or v == "關" or v == "停用" then
+        return false, true
+    end
+    return nil, false
+end
+
+--- Validate and convert a parsed `新聞來源` worksheet into normalized news source entries.
+local function parseNewsSourcesSheet(rows)
+    if type(rows) ~= "table" or #rows < 2 then
+        return nil, "格式檢查失敗：「新聞來源」工作表至少需包含表頭與 1 筆新聞來源"
+    end
+    if trim(rows[1][1]) ~= "啟用" or trim(rows[1][2]) ~= "適用範圍" or trim(rows[1][6]) ~= "清單網址範本" then
+        return nil, "格式檢查失敗：「新聞來源」表頭不符（第 1 列需為：啟用｜適用範圍｜優先順序｜來源名稱｜解析類型｜清單網址範本｜內文區塊標籤｜備註說明）"
+    end
+
+    local out = {}
+    local enabled_cnt = 0
+    for r = 2, #rows do
+        local row = rows[r]
+        local en_raw = trim(row[1])
+        local scope_raw = trim(row[2])
+        local prio_raw = trim(row[3])
+        local name = trim(row[4])
+        local driver = trim(row[5]):lower()
+        local url_tpl = trim(row[6])
+        local art_tag = trim(row[7])
+        local note = trim(row[8])
+
+        if en_raw ~= "" or scope_raw ~= "" or name ~= "" or url_tpl ~= "" then
+            local en_val, en_ok = parseEnabledFlag(en_raw)
+            if not en_ok then
+                return nil, string.format("格式檢查失敗：「新聞來源」第 %d 列「啟用」欄位「%s」無效（請填 是／否）", r, en_raw)
+            end
+            local scope = NEWS_ZH_TO_SCOPE[scope_raw]
+            if not scope then
+                return nil, string.format("格式檢查失敗：「新聞來源」第 %d 列「適用範圍」無效：「%s」（請填 台股大盤／美股大盤／陸港大盤／日股大盤／韓股大盤／其他大盤／台股個股／國際個股）", r, scope_raw)
+            end
+            local prio = tonumber(prio_raw)
+            if prio_raw ~= "" and (not prio or prio < 1) then
+                return nil, string.format("格式檢查失敗：「新聞來源」第 %d 列「優先順序」需為正整數（目前為「%s」）", r, prio_raw)
+            end
+            prio = prio and math.floor(prio) or (#out + 1)
+            if driver == "" then
+                driver = "rss"
+            end
+            if not NEWS_DRIVER_VALID[driver] then
+                return nil, string.format("格式檢查失敗：「新聞來源」第 %d 列「解析類型」無效：「%s」（可填 moneydj_search／cnyes_category／cnyes_search／rss）", r, driver)
+            end
+            if not url_tpl:match("^https?://.+") then
+                return nil, string.format("格式檢查失敗：「新聞來源」第 %d 列「清單網址範本」需以 http:// 或 https:// 開頭", r)
+            end
+            if art_tag ~= "" and not art_tag:match("^[%w_%-]+$") then
+                return nil, string.format("格式檢查失敗：「新聞來源」第 %d 列「內文區塊標籤」格式無效：「%s」（例如填 article 或留空）", r, art_tag)
+            end
+            if en_val then enabled_cnt = enabled_cnt + 1 end
+            out[#out + 1] = {
+                enabled = en_val,
+                scope = scope,
+                priority = prio,
+                name = (name ~= "") and name or "自訂新聞",
+                driver = driver,
+                url_template = url_tpl,
+                article_tag = art_tag,
+                note = note,
+            }
+        end
+    end
+
+    if #out == 0 then
+        return nil, "格式檢查失敗：「新聞來源」工作表內沒有任何有效資料列"
+    end
+    if enabled_cnt == 0 then
+        return nil, "格式檢查失敗：「新聞來源」至少需啟用 1 筆來源"
+    end
+    local summary = string.format("共 %d 筆新聞來源（啟用 %d 筆）", #out, enabled_cnt)
+    return out, summary
+end
 
 function ExcelCodec.validateAndConvertSheets(sheets, base_payload)
     if type(sheets) ~= "table" then
@@ -924,11 +1104,24 @@ function ExcelCodec.validateAndConvertSheets(sheets, base_payload)
         end
     end
 
+    -- 5. Optional: 新聞來源 (also supported inside full stock168_backup.xlsx)
+    local s5 = sheets["新聞來源"]
+    if s5 and #s5 >= 2 then
+        local ns_list, ns_err = parseNewsSourcesSheet(s5)
+        if not ns_list then
+            return nil, ns_err
+        end
+        out.custom_news_sources = ns_list
+    end
+
     local summary = string.format("8 頁共 %d 檔個股、%d 個國際類別", total_stocks, #(out.custom_sectors or {}))
+    if out.custom_news_sources then
+        summary = summary .. string.format("、%d 筆新聞來源", #out.custom_news_sources)
+    end
     return out, summary
 end
 
---- Parse and validate a standard `.xlsx` (OOXML ZIP) file on disk.
+--- Parse and validate a standard `.xlsx` (OOXML ZIP) file on disk for full backup restore.
 function ExcelCodec.importExcelFile(fs_path, base_payload)
     local f, ferr = io.open(fs_path, "rb")
     if not f then
@@ -953,6 +1146,37 @@ function ExcelCodec.importExcelFile(fs_path, base_payload)
     end
 
     return ExcelCodec.validateAndConvertSheets(sheets, base_payload)
+end
+
+--- Parse and validate a standalone news sources `.xlsx` file (must contain「新聞來源」sheet).
+function ExcelCodec.importNewsSourcesExcel(fs_path)
+    local f, ferr = io.open(fs_path, "rb")
+    if not f then
+        return nil, "找不到檔案：" .. tostring(fs_path) .. "\n(" .. tostring(ferr or "") .. ")"
+    end
+    local head = f:read(4) or ""
+    f:seek("set", 0)
+    local raw = f:read("*a")
+    f:close()
+
+    if not raw or raw == "" then
+        return nil, "Excel 檔案內容為空"
+    end
+    if head:sub(1, 2) ~= "PK" then
+        return nil, "不支援此檔案格式，請使用標準「Excel 活頁簿 (*.xlsx)」格式儲存後再匯入。"
+    end
+
+    local sheets, err = parseXlsxBinary(raw, fs_path)
+    if not sheets then
+        return nil, err or "無法解析 .xlsx 檔案"
+    end
+
+    local ns_sheet = sheets["新聞來源"]
+    if not ns_sheet then
+        return nil, "格式檢查失敗：找不到「新聞來源」工作表，請先透過「下載.xlsx範本」產生範本後再修改匯入。"
+    end
+
+    return parseNewsSourcesSheet(ns_sheet)
 end
 
 return ExcelCodec

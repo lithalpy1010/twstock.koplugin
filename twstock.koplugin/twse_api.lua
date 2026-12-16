@@ -3213,16 +3213,201 @@ local function parseRssPubDate(raw)
     return 0, raw:sub(1, 16)
 end
 
-local function fetchCnyesCategoryNews(category, limit)
+--------------------------------------------------------------------------------
+-- Configurable Multi-Driver News Engine (MoneyDJ / 鉅亨網 / 通用 RSS)
+--------------------------------------------------------------------------------
+
+TwseApi.NEWS_SCOPE_ORDER = {
+    "index_TW", "index_US", "index_CN", "index_JP", "index_KR", "index_OTHER",
+    "stock_TW", "stock_GLOBAL",
+}
+
+TwseApi.NEWS_SCOPE_LABELS = {
+    index_TW = "台股大盤",
+    index_US = "美股大盤",
+    index_CN = "陸港大盤",
+    index_JP = "日股大盤",
+    index_KR = "韓股大盤",
+    index_OTHER = "其他大盤",
+    stock_TW = "台股個股",
+    stock_GLOBAL = "國際個股",
+}
+
+TwseApi.NEWS_VALID_DRIVERS = {
+    moneydj_search = true,
+    cnyes_category = true,
+    cnyes_search = true,
+    rss = true,
+}
+
+TwseApi.DEFAULT_NEWS_SOURCES = {
+    {
+        enabled = true, scope = "index_TW", priority = 1,
+        name = "鉅亨網", driver = "cnyes_category",
+        url_template = "https://api.cnyes.com/media/api/v1/newslist/category/tw_stock?limit={limit}",
+        article_tag = "", note = "台股大盤即時新聞（自帶全文摘要）",
+    },
+    {
+        enabled = true, scope = "index_TW", priority = 2,
+        name = "MoneyDJ理財網", driver = "moneydj_search",
+        url_template = "https://www.moneydj.com/KMDJ/Search/List.aspx?_Query_={query}&_QueryType_=NW",
+        article_tag = "article", note = "台股大盤備援（點標題抓完整全文）",
+    },
+    {
+        enabled = true, scope = "index_US", priority = 1,
+        name = "鉅亨網", driver = "cnyes_category",
+        url_template = "https://api.cnyes.com/media/api/v1/newslist/category/us_stock?limit={limit}",
+        article_tag = "", note = "美股大盤即時新聞",
+    },
+    {
+        enabled = true, scope = "index_US", priority = 2,
+        name = "MoneyDJ理財網", driver = "moneydj_search",
+        url_template = "https://www.moneydj.com/KMDJ/Search/List.aspx?_Query_={query}&_QueryType_=NW",
+        article_tag = "article", note = "美股大盤備援",
+    },
+    {
+        enabled = true, scope = "index_CN", priority = 1,
+        name = "鉅亨網", driver = "cnyes_category",
+        url_template = "https://api.cnyes.com/media/api/v1/newslist/category/cn_stock?limit={limit}",
+        article_tag = "", note = "陸港大盤即時新聞",
+    },
+    {
+        enabled = true, scope = "index_CN", priority = 2,
+        name = "MoneyDJ理財網", driver = "moneydj_search",
+        url_template = "https://www.moneydj.com/KMDJ/Search/List.aspx?_Query_={query}&_QueryType_=NW",
+        article_tag = "article", note = "陸港大盤備援",
+    },
+    {
+        enabled = true, scope = "index_JP", priority = 1,
+        name = "MoneyDJ理財網", driver = "moneydj_search",
+        url_template = "https://www.moneydj.com/KMDJ/Search/List.aspx?_Query_={query}&_QueryType_=NW",
+        article_tag = "article", note = "日股大盤全文新聞",
+    },
+    {
+        enabled = true, scope = "index_JP", priority = 2,
+        name = "鉅亨網", driver = "cnyes_category",
+        url_template = "https://api.cnyes.com/media/api/v1/newslist/category/wd_stock?limit={limit}",
+        article_tag = "", note = "國際股備援",
+    },
+    {
+        enabled = true, scope = "index_KR", priority = 1,
+        name = "MoneyDJ理財網", driver = "moneydj_search",
+        url_template = "https://www.moneydj.com/KMDJ/Search/List.aspx?_Query_={query}&_QueryType_=NW",
+        article_tag = "article", note = "韓股大盤全文新聞",
+    },
+    {
+        enabled = true, scope = "index_KR", priority = 2,
+        name = "鉅亨網", driver = "cnyes_category",
+        url_template = "https://api.cnyes.com/media/api/v1/newslist/category/wd_stock?limit={limit}",
+        article_tag = "", note = "國際股備援",
+    },
+    {
+        enabled = true, scope = "index_OTHER", priority = 1,
+        name = "鉅亨網", driver = "cnyes_category",
+        url_template = "https://api.cnyes.com/media/api/v1/newslist/category/wd_stock?limit={limit}",
+        article_tag = "", note = "歐股／全球大盤新聞",
+    },
+    {
+        enabled = true, scope = "stock_TW", priority = 1,
+        name = "MoneyDJ理財網", driver = "moneydj_search",
+        url_template = "https://www.moneydj.com/KMDJ/Search/List.aspx?_Query_={query}&_QueryType_=NW",
+        article_tag = "article", note = "台股個股全文（自動過濾無內文與權證表）",
+    },
+    {
+        enabled = true, scope = "stock_TW", priority = 2,
+        name = "鉅亨網", driver = "cnyes_search",
+        url_template = "https://api.cnyes.com/media/api/v1/search?q={query}&limit={limit}",
+        article_tag = "", note = "不足 3 則時自動補齊（自帶內文）",
+    },
+    {
+        enabled = false, scope = "stock_TW", priority = 3,
+        name = "Yahoo奇摩股市", driver = "rss",
+        url_template = "https://tw.stock.yahoo.com/rss?s={code}.TW",
+        article_tag = "article", note = "範例來源：將啟用改為「是」即可開啟",
+    },
+    {
+        enabled = true, scope = "stock_TW", priority = 4,
+        name = "Google新聞", driver = "rss",
+        url_template = "https://news.google.com/rss/search?q={query}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        article_tag = "", note = "最後保底來源",
+    },
+    {
+        enabled = true, scope = "stock_GLOBAL", priority = 1,
+        name = "MoneyDJ理財網", driver = "moneydj_search",
+        url_template = "https://www.moneydj.com/KMDJ/Search/List.aspx?_Query_={query}&_QueryType_=NW",
+        article_tag = "article", note = "美／日／韓／陸個股全文新聞",
+    },
+    {
+        enabled = true, scope = "stock_GLOBAL", priority = 2,
+        name = "鉅亨網", driver = "cnyes_search",
+        url_template = "https://api.cnyes.com/media/api/v1/search?q={query}&limit={limit}",
+        article_tag = "", note = "不足 3 則時自動補齊",
+    },
+    {
+        enabled = true, scope = "stock_GLOBAL", priority = 3,
+        name = "Google新聞", driver = "rss",
+        url_template = "https://news.google.com/rss/search?q={query}&hl=zh-TW&gl=TW&ceid=TW:zh-Hant",
+        article_tag = "", note = "最後保底來源",
+    },
+}
+
+function TwseApi.cloneNewsSources(src_list)
+    local out = {}
+    for idx, s in ipairs(src_list or TwseApi.DEFAULT_NEWS_SOURCES) do
+        if type(s) == "table" and type(s.url_template) == "string" and s.url_template ~= "" then
+            out[#out + 1] = {
+                enabled = (s.enabled ~= false),
+                scope = tostring(s.scope or "stock_TW"),
+                priority = tonumber(s.priority) or idx,
+                name = tostring(s.name or "自訂新聞"),
+                driver = tostring(s.driver or "rss"),
+                url_template = tostring(s.url_template),
+                article_tag = tostring(s.article_tag or ""),
+                note = tostring(s.note or ""),
+            }
+        end
+    end
+    return out
+end
+
+TwseApi.NEWS_SOURCES = TwseApi.cloneNewsSources(TwseApi.DEFAULT_NEWS_SOURCES)
+TwseApi._article_cache = {}
+
+function TwseApi.getNewsSources()
+    return TwseApi.cloneNewsSources(TwseApi.NEWS_SOURCES)
+end
+
+function TwseApi.setCustomNewsSources(list)
+    if type(list) == "table" and #list > 0 then
+        TwseApi.NEWS_SOURCES = TwseApi.cloneNewsSources(list)
+    else
+        TwseApi.NEWS_SOURCES = TwseApi.cloneNewsSources(TwseApi.DEFAULT_NEWS_SOURCES)
+    end
+    TwseApi._news_cache = {}
+    TwseApi._article_cache = {}
+    return TwseApi.NEWS_SOURCES
+end
+
+local function expandNewsUrl(tpl, vars)
+    if type(tpl) ~= "string" then return "" end
+    local out = tpl
+    out = out:gsub("{query}", function() return urlEncodeUTF8(vars.query or "") end)
+    out = out:gsub("{code}", function() return urlEncodeUTF8(vars.code or "") end)
+    out = out:gsub("{name}", function() return urlEncodeUTF8(vars.name or "") end)
+    out = out:gsub("{limit}", tostring(vars.limit or 15))
+    return out
+end
+
+local function fetchCnyesCategoryUrl(url, src_name, limit)
     local getter = TwseApi._http_get or TwseApi._defaultHttpGet
-    local url = string.format("https://api.cnyes.com/media/api/v1/newslist/category/%s?limit=%d", category, limit or 15)
-    local body, err = getter(url, 6, 10)
+    local body, err = getter(url, 5, 9)
     if not body then return nil, err end
     local decoded = TwseApi._decodeJson(body)
     local rows = decoded and decoded.items and decoded.items.data
     if type(rows) ~= "table" then return nil, "鉅亨網新聞格式異常" end
 
     local items = {}
+    local max_n = limit or 15
     for _, r in ipairs(rows) do
         local title = cleanHtmlText(r.title or "")
         if title ~= "" then
@@ -3235,37 +3420,39 @@ local function fetchCnyesCategoryNews(category, limit)
             local summary = cleanHtmlText(r.summary or "")
             if summary == "" and r.content then
                 summary = cleanHtmlText(r.content)
-                if #summary > 900 then
-                    summary = summary:sub(1, 900) .. "…"
+                if #summary > 1800 then
+                    summary = summary:sub(1, 1800) .. "…"
                 end
             end
             items[#items + 1] = {
                 title = title,
-                source = "鉅亨網",
+                source = src_name or "鉅亨網",
                 pub_ts = ts,
                 pub_str = pub_str,
                 summary = summary,
                 url = r.newsId and ("https://news.cnyes.com/news/id/" .. tostring(r.newsId)) or "",
             }
+            if #items >= max_n then break end
         end
     end
     return items, nil
 end
 
-local function fetchGoogleNewsRss(query, limit)
+--- Generic RSS driver: supports Yahoo奇摩股市, 經濟日報, 工商時報, Google新聞, or any standard RSS feed.
+local function fetchGenericRssUrl(url, default_src_name, article_tag, limit)
     local getter = TwseApi._http_get or TwseApi._defaultHttpGet
-    local url = "https://news.google.com/rss/search?q=" .. urlEncodeUTF8(query) .. "&hl=zh-TW&gl=TW&ceid=TW:zh-Hant"
-    local body, err = getter(url, 6, 10)
+    local body, err = getter(url, 5, 9)
     if not body then return nil, err end
 
     local items = {}
     local max_n = limit or 15
-    for block in body:gmatch("<item>(.-)</item>") do
-        local raw_title = block:match("<title>(.-)</title>") or ""
-        local raw_pub = block:match("<pubDate>(.-)</pubDate>") or ""
+    local has_tag = (type(article_tag) == "string" and article_tag ~= "")
+    for block in body:gmatch("<item[^>]*>(.-)</item>") do
+        local raw_title = block:match("<title[^>]*>(.-)</title>") or ""
+        local raw_pub = block:match("<pubDate[^>]*>(.-)</pubDate>") or ""
         local raw_src = block:match("<source[^>]*>(.-)</source>") or ""
-        local raw_desc = block:match("<description>(.-)</description>") or ""
-        local raw_link = block:match("<link>(.-)</link>") or ""
+        local raw_desc = block:match("<description[^>]*>(.-)</description>") or ""
+        local raw_link = block:match("<link[^>]*>(.-)</link>") or ""
 
         local title = cleanHtmlText(raw_title)
         local source = cleanHtmlText(raw_src)
@@ -3275,18 +3462,24 @@ local function fetchGoogleNewsRss(query, limit)
                 title = title:sub(1, -#suffix - 1)
             end
         else
-            source = "Google 新聞"
+            source = (default_src_name and default_src_name ~= "") and default_src_name or "RSS 新聞"
         end
 
         if title ~= "" then
             local ts, pub_str = parseRssPubDate(raw_pub)
             local summary = cleanHtmlText(raw_desc)
+            -- Drop useless Google-style descriptions that merely repeat the title
+            if summary == title or summary == (title .. " " .. source) then
+                summary = ""
+            end
             items[#items + 1] = {
                 title = title,
                 source = source,
                 pub_ts = ts,
                 pub_str = pub_str,
                 summary = summary,
+                has_full_article = has_tag,
+                article_tag = has_tag and article_tag or nil,
                 url = cleanHtmlText(raw_link),
             }
             if #items >= max_n then break end
@@ -3295,12 +3488,321 @@ local function fetchGoogleNewsRss(query, limit)
     return items, nil
 end
 
---- Fetch relevant Traditional Chinese news for any market index or individual stock (cached 5 min).
-function TwseApi.fetchNews(entry, force_refresh)
-    if type(entry) ~= "table" then return nil, "缺少標的資訊" end
+local function parseMoneyDjDate(raw)
+    if type(raw) ~= "string" then return 0, "--" end
+    local y, mo, d, hh, mm, ss = raw:match("(%d%d%d%d)%-(%d%d)%-(%d%d)%s+(%d%d):(%d%d):?(%d*)")
+    if y and mo and d and hh and mm then
+        local local_now = os.time()
+        local sys_tz_off = local_now - os.time(os.date("!*t", local_now))
+        local ts = os.time({
+            year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+            hour = tonumber(hh), min = tonumber(mm), sec = tonumber(ss) or 0,
+        }) + sys_tz_off - (8 * 3600)
+        return ts, string.format("%s/%s %s:%s", mo, d, hh, mm)
+    end
+    return 0, raw:sub(1, 16)
+end
+
+local function isMoneyDjSpamTitle(title, exclude_tw_filings)
+    if title:find("無內文", 1, true) then
+        return true
+    end
+    if title:find("權證", 1, true)
+        and (title:find("彙總表", 1, true) or title:find("掛牌", 1, true)
+             or title:find("審核", 1, true) or title:find("上市", 1, true))
+    then
+        return true
+    end
+    if title:find("前20名排行", 1, true) or title:find("前30名合計表", 1, true) then
+        return true
+    end
+    if exclude_tw_filings then
+        if title:find("公告本公司", 1, true)
+            or title:find("現金增資", 1, true)
+            or title:find("認股基準日", 1, true)
+            or title:find("董事會決議", 1, true)
+            or title:find("限制員工權利", 1, true)
+            or title:find("澄清", 1, true)
+            or title:find("《台股", 1, true)
+            or title:find("〈台股", 1, true)
+        then
+            return true
+        end
+    end
+    return false
+end
+
+--- Fetch Traditional Chinese stock/market news from MoneyDJ理財網 (UTF-8, full articles available).
+local function fetchMoneyDjNewsUrl(url, src_name, article_tag, match_keywords, limit, opts)
+    local getter = TwseApi._http_get or TwseApi._defaultHttpGet
+    local body, err = getter(url, 5, 9)
+    if not body then return nil, err end
+
+    local strict_match = (type(opts) == "table" and opts.strict_match == true)
+    local exclude_tw = (type(opts) == "table" and opts.exclude_tw_filings == true)
+
+    local base_origin = url:match("^(https?://[^/]+)") or "https://www.moneydj.com"
+    local direct_items = {}
+    local other_items = {}
+    local seen_url = {}
+    local max_n = limit or 15
+
+    for tr in body:gmatch("<tr[^>]*>(.-)</tr>") do
+        local href, raw_title, raw_dt = tr:match('<td[^>]*>%s*<a[^>]+href="([^"]*[nN]ews[vV]iewer%.aspx[^"]*)"[^>]*>(.-)</a>%s*</td>%s*<td[^>]*>(.-)</td>')
+        if href and raw_title then
+            local title = cleanHtmlText(raw_title)
+            if title ~= "" and not isMoneyDjSpamTitle(title, exclude_tw) then
+                local clean_href = href:gsub("&amp;", "&")
+                local full_url
+                if clean_href:match("^https?://") then
+                    full_url = clean_href
+                elseif clean_href:sub(1, 1) == "/" then
+                    full_url = base_origin .. clean_href
+                else
+                    clean_href = clean_href:gsub("^%.%./", "")
+                    full_url = base_origin .. "/KMDJ/" .. clean_href
+                end
+                if not seen_url[full_url] then
+                    seen_url[full_url] = true
+                    local ts, pub_str = parseMoneyDjDate(cleanHtmlText(raw_dt))
+                    local item = {
+                        title = title,
+                        source = (src_name and src_name ~= "") and src_name or "MoneyDJ理財網",
+                        pub_ts = ts,
+                        pub_str = pub_str,
+                        summary = "",
+                        has_full_article = true,
+                        article_tag = (article_tag and article_tag ~= "") and article_tag or "article",
+                        url = full_url,
+                    }
+                    local is_direct = false
+                    if type(match_keywords) == "table" then
+                        -- Avoid false positive "15日經濟日報" matching "日經"
+                        local tl = title:gsub("日經濟", ""):lower()
+                        for _, kw in ipairs(match_keywords) do
+                            if kw and kw ~= "" and tl:find(kw:lower(), 1, true) then
+                                is_direct = true
+                                break
+                            end
+                        end
+                    end
+                    if is_direct then
+                        direct_items[#direct_items + 1] = item
+                    else
+                        other_items[#other_items + 1] = item
+                    end
+                end
+            end
+        end
+    end
+
+    local items = {}
+    for _, it in ipairs(direct_items) do
+        items[#items + 1] = it
+        if #items >= max_n then break end
+    end
+    -- Never pad with unrelated headlines when strict_match is enabled or we already have >= 3 relevant hits!
+    if (not strict_match) and #items < 3 then
+        for _, it in ipairs(other_items) do
+            items[#items + 1] = it
+            if #items >= math.min(max_n, 6) then break end
+        end
+    end
+    return items, nil
+end
+
+--- Fetch rich-summary stock news via cnyes (鉅亨網) Search API.
+local function fetchCnyesSearchUrl(url, src_name, limit)
+    local getter = TwseApi._http_get or TwseApi._defaultHttpGet
+    local body, err = getter(url, 5, 9)
+    if not body then return nil, err end
+    local decoded = TwseApi._decodeJson(body)
+    local rows = decoded and decoded.items and decoded.items.data
+    if type(rows) ~= "table" then return nil, "鉅亨網搜尋格式異常" end
+
+    local items = {}
+    local max_n = limit or 15
+    for _, r in ipairs(rows) do
+        local title = cleanHtmlText(r.title or "")
+        if title ~= "" then
+            local ts = TwseApi.parseNumber(r.publishAt) or 0
+            local pub_str = "--"
+            if ts > 0 then
+                local tw = TwseApi.getTaiwanTime(ts)
+                pub_str = string.format("%02d/%02d %02d:%02d", tw.month, tw.day, tw.hour, tw.min)
+            end
+            local summary = cleanHtmlText(r.content or r.summary or "")
+            items[#items + 1] = {
+                title = title,
+                source = (src_name and src_name ~= "") and src_name or "鉅亨網",
+                pub_ts = ts,
+                pub_str = pub_str,
+                summary = summary,
+                url = r.newsId and ("https://news.cnyes.com/news/id/" .. tostring(r.newsId)) or "",
+            }
+            if #items >= max_n then break end
+        end
+    end
+    return items, nil
+end
+
+local function makeCaseInsensitiveTagPattern(tag_name)
+    local pat = {}
+    for i = 1, #tag_name do
+        local ch = tag_name:sub(i, i)
+        if ch:match("%a") then
+            pat[#pat + 1] = "[" .. ch:lower() .. ch:upper() .. "]"
+        else
+            pat[#pat + 1] = ch
+        end
+    end
+    local tp = table.concat(pat)
+    return "<" .. tp .. "[^>]*>(.-)</" .. tp .. ">"
+end
+
+--- Fetch complete article body on demand (MoneyDJ or any HTML article tag) with 15-min cache.
+function TwseApi.fetchNewsArticle(url, article_tag)
+    if type(url) ~= "string" or url == "" then
+        return nil, "無新聞網址"
+    end
+    local tag = (type(article_tag) == "string" and article_tag:match("^[%w_%-]+$")) and article_tag or "article"
+    local cache_key = url .. "|" .. tag
+    local now_ts = os.time()
+    local cached = TwseApi._article_cache[cache_key] or TwseApi._article_cache[url]
+    if cached and (now_ts - cached.fetched_at) < 900 then
+        return cached.text, nil
+    end
+
+    local getter = TwseApi._http_get or TwseApi._defaultHttpGet
+    local body, err = getter(url, 5, 9)
+    if not body then
+        return nil, err or "無法載入新聞內文"
+    end
+
+    local raw_article = body:match(makeCaseInsensitiveTagPattern(tag))
+    if (not raw_article or raw_article == "") and tag ~= "article" then
+        raw_article = body:match(makeCaseInsensitiveTagPattern("article"))
+    end
+    if (not raw_article or raw_article == "") and url:lower():find("moneydj%.com", 1, false) then
+        raw_article = body:match('id="MainContent_Contents_mainArticle"[^>]*>(.-)</div>')
+    end
+
+    if not raw_article or raw_article == "" then
+        return nil, "無法解析新聞內文"
+    end
+
+    -- Strip embedded scripts/styles cleanly before converting HTML to readable paragraphs
+    raw_article = raw_article:gsub("<[sS][cC][rR][iI][pP][tT][^>]*>.-</[sS][cC][rR][iI][pP][tT]>", "")
+    raw_article = raw_article:gsub("<[sS][tT][yY][lL][eE][^>]*>.-</[sS][tT][yY][lL][eE]>", "")
+    raw_article = raw_article:gsub("</[pP]>", "\n\n")
+    raw_article = raw_article:gsub("<[bB][rR]%s*/?>", "\n")
+    local text = cleanHtmlText(raw_article)
+    if text == "" then
+        return nil, "此則新聞暫無內文"
+    end
+
+    TwseApi._article_cache[cache_key] = { fetched_at = now_ts, text = text }
+    TwseApi._article_cache[url] = { fetched_at = now_ts, text = text }
+    return text, nil
+end
+
+local function resolveNewsScopeAndVars(entry)
     local code = entry.code or ""
     local name = entry.name or code
     local region = entry.region or "TW"
+    local is_index = entry.is_index == true
+
+    if is_index then
+        if region == "TW" or code == TwseApi.INDEX_TSE or code == TwseApi.INDEX_OTC or code == TwseApi.INDEX_TXF_NIGHT then
+            return "index_TW", { query = "台股", code = code, name = name, limit = 15, strict_match = true }, { "台股", "加權", "櫃買", "台指" }
+        elseif region == "US" then
+            return "index_US", { query = "美股", code = code, name = name, limit = 15, strict_match = true, exclude_tw_filings = true }, { "美股", "道瓊", "那指", "那斯達克", "費半", "標普", "Fed", "聯準會" }
+        elseif region == "CN" or region == "HK" then
+            return "index_CN", { query = "陸股", alt_query = "港股", code = code, name = name, limit = 15, strict_match = true, exclude_tw_filings = true }, { "陸股", "港股", "上證", "深證", "滬深", "恆生", "A股", "中國", "香港" }
+        elseif region == "JP" then
+            return "index_JP", { query = "日經", alt_query = "日本股市", code = code, name = name, limit = 15, strict_match = true, exclude_tw_filings = true }, { "日股", "日經", "東證", "日本", "日銀", "日圓", "日企", "東京", "軟銀", "豐田", "任天堂", "索尼", "夏普", "瑞薩", "村田" }
+        elseif region == "KR" then
+            return "index_KR", { query = "KOSPI", alt_query = "韓股", code = code, name = name, limit = 15, strict_match = true, exclude_tw_filings = true }, { "韓股", "KOSPI", "KOSDAQ", "韓國", "南韓", "韓元", "三星", "海力士", "現代" }
+        else
+            return "index_OTHER", { query = name, code = code, name = name, limit = 15, strict_match = true, exclude_tw_filings = true }, { name }
+        end
+    end
+
+    local is_gl = (entry.is_global == true or entry.ex == "global")
+    local clean_name = name:gsub("%s*ADR$", ""):gsub("%-港$", ""):gsub("%-A$", ""):gsub("%-KY$", "")
+    local base_code = code:gsub("%.[A-Z]+$", "")
+    local primary_q = (clean_name ~= "" and clean_name ~= code) and clean_name or base_code
+    local kws = { clean_name, base_code }
+    if #clean_name >= 6 then
+        local b1, b2 = clean_name:byte(1), clean_name:byte(4)
+        if b1 and b1 >= 0xE0 and b2 and b2 >= 0xE0 then
+            kws[#kws + 1] = clean_name:sub(1, 6)
+        end
+    end
+    local scope = is_gl and "stock_GLOBAL" or "stock_TW"
+    return scope, {
+        query = primary_q,
+        alt_query = (base_code ~= "" and base_code ~= primary_q) and base_code or nil,
+        rss_query = is_gl and (clean_name .. " " .. base_code .. " 股價") or (code .. " " .. clean_name),
+        code = base_code,
+        name = clean_name,
+        limit = 15,
+        exclude_tw_filings = is_gl,
+    }, kws
+end
+
+local function runNewsDriver(src, vars, kws, limit)
+    local driver = src.driver or "rss"
+    local tpl = src.url_template or ""
+    if driver == "cnyes_category" then
+        return fetchCnyesCategoryUrl(expandNewsUrl(tpl, vars), src.name, limit)
+    elseif driver == "cnyes_search" then
+        return fetchCnyesSearchUrl(expandNewsUrl(tpl, vars), src.name, limit)
+    elseif driver == "moneydj_search" then
+        local opts = {
+            strict_match = vars.strict_match == true,
+            exclude_tw_filings = vars.exclude_tw_filings == true,
+        }
+        local url = expandNewsUrl(tpl, vars)
+        local items, err = fetchMoneyDjNewsUrl(url, src.name, src.article_tag, kws, limit, opts)
+        local want_merge = vars.strict_match and 10 or 3
+        if vars.alt_query and (not items or #items < want_merge) then
+            local alt_vars = { query = vars.alt_query, code = vars.code, name = vars.name, limit = limit }
+            local extra = fetchMoneyDjNewsUrl(expandNewsUrl(tpl, alt_vars), src.name, src.article_tag, kws, limit, opts)
+            if type(extra) == "table" and #extra > 0 then
+                local merged = {}
+                local seen = {}
+                for _, it in ipairs(items or {}) do
+                    local k = (it.url and it.url ~= "") and it.url or it.title
+                    if k and not seen[k] then seen[k] = true; merged[#merged + 1] = it end
+                end
+                for _, it in ipairs(extra) do
+                    local k = (it.url and it.url ~= "") and it.url or it.title
+                    if k and not seen[k] then seen[k] = true; merged[#merged + 1] = it end
+                end
+                table.sort(merged, function(a, b) return (a.pub_ts or 0) > (b.pub_ts or 0) end)
+                while #merged > (limit or 15) do table.remove(merged) end
+                items = merged
+            end
+        end
+        return items, err
+    elseif driver == "rss" then
+        local r_vars = {
+            query = (tpl:find("news%.google%.com") and vars.rss_query) or vars.query,
+            code = vars.code,
+            name = vars.name,
+            limit = limit,
+        }
+        return fetchGenericRssUrl(expandNewsUrl(tpl, r_vars), src.name, src.article_tag, limit)
+    end
+    return nil, "不支援的新聞解析類型：" .. tostring(driver)
+end
+
+--- Fetch relevant Traditional Chinese news for any market index or individual stock (cached 5 min).
+-- Dynamically driven by `TwseApi.NEWS_SOURCES` (editable via Excel .xlsx -> .json!).
+function TwseApi.fetchNews(entry, force_refresh)
+    if type(entry) ~= "table" then return nil, "缺少標的資訊" end
+    local code = entry.code or ""
     local is_index = entry.is_index == true
     local cache_key = string.format("NEWS:%s:%s", code, is_index and "IDX" or "STK")
     local now_ts = os.time()
@@ -3310,59 +3812,47 @@ function TwseApi.fetchNews(entry, force_refresh)
         return cached.items, nil
     end
 
-    local items = nil
-    local err = nil
+    local scope, vars, kws = resolveNewsScopeAndVars(entry)
+    local candidates = {}
+    for _, s in ipairs(TwseApi.NEWS_SOURCES or TwseApi.DEFAULT_NEWS_SOURCES) do
+        if s.enabled ~= false and s.scope == scope then
+            candidates[#candidates + 1] = s
+        end
+    end
+    table.sort(candidates, function(a, b)
+        return (tonumber(a.priority) or 99) < (tonumber(b.priority) or 99)
+    end)
 
-    if is_index then
-        if region == "TW" or code == TwseApi.INDEX_TSE or code == TwseApi.INDEX_OTC or code == TwseApi.INDEX_TXF_NIGHT then
-            items, err = fetchCnyesCategoryNews("tw_stock", 15)
-            if not items or #items == 0 then
-                items, err = fetchGoogleNewsRss("台股 大盤 加權指數", 15)
+    local combined = {}
+    local seen_key = {}
+    local last_err = nil
+    local min_target = is_index and 1 or 3
+
+    for _, src in ipairs(candidates) do
+        local list, err = runNewsDriver(src, vars, kws, 15)
+        if type(list) == "table" and #list > 0 then
+            for _, it in ipairs(list) do
+                local dedup = (it.url and it.url ~= "") and it.url or it.title
+                if dedup and not seen_key[dedup] then
+                    seen_key[dedup] = true
+                    combined[#combined + 1] = it
+                    if #combined >= 15 then break end
+                end
             end
-        elseif region == "US" then
-            items, err = fetchCnyesCategoryNews("us_stock", 15)
-            if not items or #items == 0 then
-                items, err = fetchGoogleNewsRss("美股 " .. name, 15)
+            if #combined >= min_target then
+                break
             end
-        elseif region == "CN" then
-            items, err = fetchCnyesCategoryNews("cn_stock", 15)
-            if not items or #items == 0 then
-                items, err = fetchGoogleNewsRss("陸股 港股 " .. name, 15)
-            end
-        elseif region == "JP" then
-            items, err = fetchGoogleNewsRss("日股 " .. name .. " 日經 東證", 15)
-            if not items or #items == 0 then
-                items, err = fetchCnyesCategoryNews("wd_stock", 15)
-            end
-        elseif region == "KR" then
-            items, err = fetchGoogleNewsRss("韓股 KOSPI 韓國股市", 15)
-            if not items or #items == 0 then
-                items, err = fetchCnyesCategoryNews("wd_stock", 15)
-            end
-        else
-            items, err = fetchCnyesCategoryNews("wd_stock", 15)
-        end
-    else
-        local clean_name = name:gsub("%s*ADR$", ""):gsub("%-港$", ""):gsub("%-A$", "")
-        local q_str
-        if entry.is_global or entry.ex == "global" then
-            local base_code = code:gsub("%.[A-Z]+$", "")
-            q_str = clean_name .. " " .. base_code .. " 股價"
-        else
-            q_str = code .. " " .. clean_name
-        end
-        items, err = fetchGoogleNewsRss(q_str, 15)
-        if not items or #items == 0 then
-            items, err = fetchGoogleNewsRss(clean_name .. " 股市", 15)
+        elseif err then
+            last_err = err
         end
     end
 
-    if not items or #items == 0 then
-        return nil, err or "目前查無相關新聞"
+    if #combined == 0 then
+        return nil, last_err or "目前查無相關新聞"
     end
 
-    TwseApi._news_cache[cache_key] = { fetched_at = now_ts, items = items }
-    return items, nil
+    TwseApi._news_cache[cache_key] = { fetched_at = now_ts, items = combined }
+    return combined, nil
 end
 
 return TwseApi
