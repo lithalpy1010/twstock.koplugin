@@ -1,8 +1,8 @@
-# 股市看盤168 (`twstock.koplugin` v2.9.0)
+# 股市看盤168 (`twstock.koplugin` v1.0.0)
 
 專為經 **Véra 越獄的 Kindle**（Paperwhite 11/12 代、Basic 2022、Colorsoft、Scribe）與 **Android KOReader**（如 Pixel 7 Pro）設計的全方位電子紙即時看盤插件。
 
-## 主要功能 (`v2.9.0`)
+## 主要功能 (`v1.0.0`)
 
 - **Kindle Scribe（1860×2480）深度流暢度最佳化**：非阻塞背景子程序抓取（`async_task.lua`）、圖示／走勢圖／K 線 Blitbuffer 離屏快取、視口裁切（Viewport Culling）、連段批次繪製、無變動免重繪與 eMMC 寫入節流，全系列 Kindle 皆適用。
 - **極速載入的大盤總覽**：
@@ -33,6 +33,3 @@
 
 > *※ 本插件之量化趨勢預測、技術指標與新聞摘要僅供資訊參考，不構成任何投資建議。*
 
-## 自動打包與網頁建立 Release
-
-本專案內含 `.github/workflows/release.yml`，已針對 GitHub 網頁版操作最佳化：直接在 GitHub 網頁建立並發布 Release 時，會自動打包 `twstock.koplugin.zip` 並以 `--clobber` 附加至該 Release，不會與網頁建立 Release 衝突（亦支援 `git push` tag 與手動觸發 Actions）。
