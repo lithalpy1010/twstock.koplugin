@@ -34,6 +34,3 @@
 
 > *※ 本插件之量化趨勢預測、技術指標與新聞摘要僅供資訊參考，不構成任何投資建議。*
 
-## 自動打包與網頁建立 Release
-
-本專案內含 `.github/workflows/release.yml`，已針對 GitHub 網頁版操作最佳化：直接在 GitHub 網頁建立並發布 Release 時，會自動打包 `twstock.koplugin.zip` 並以 `--clobber` 附加至該 Release，不會與網頁建立 Release 衝突（亦支援 `git push` tag 與手動觸發 Actions）。
