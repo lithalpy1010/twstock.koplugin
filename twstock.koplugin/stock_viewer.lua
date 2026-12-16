@@ -203,10 +203,12 @@ function RowMeasureWrapper:paintTo(bb, x, y)
     self.dimen.x = x
     self.dimen.y = y
     if self.row_meta then
+        self.row_meta.screen_x = x
         self.row_meta.screen_y = y
+        self.row_meta.screen_w = self.dimen.w
         self.row_meta.screen_h = self.dimen.h
     end
-    -- Viewport culling: still record screen_y above for drag hit-testing, but skip off-screen paint!
+    -- Viewport culling: still record screen bounds above for drag hit-testing, but skip off-screen paint!
     if bb.getHeight and (y + (self.dimen.h or 0) <= 0 or y >= bb:getHeight()) then
         return
     end
@@ -391,6 +393,7 @@ function StockViewer:init()
 
     self.view_mode = (self.plugin and self.plugin.getViewMode) and self.plugin:getViewMode() or "indices"
     self.edit_mode = false
+    self.index_edit_mode = false
     self.is_loading = false
     self.error_msg = nil
     self.indices = {}        -- TW + TAIFEX + CNBC + Global indices keyed by code
@@ -436,6 +439,11 @@ function StockViewer:init()
     self._pan_drag_last_pos = nil
     self._picked_code = nil
     self._rendered_rows = {}
+    self._idx_drag_code = nil
+    self._idx_drag_start_pos = nil
+    self._idx_drag_last_pos = nil
+    self._idx_picked_code = nil
+    self._rendered_index_cards = {}
     self._draft_pages = nil
     self._draft_dirty = false
     self._edit_locked = false
@@ -701,6 +709,16 @@ function StockViewer:toggleKeepAwake()
     })
 end
 
+function StockViewer:toggleIndexEditMode()
+    self.index_edit_mode = not self.index_edit_mode
+    self._idx_drag_code = nil
+    self._idx_drag_start_pos = nil
+    self._idx_drag_last_pos = nil
+    self._idx_picked_code = nil
+    self._last_view_fp = nil
+    self:rebuildAndRepaint("ui")
+end
+
 function StockViewer:switchViewMode(mode)
     if mode ~= "indices" and mode ~= "stocks" then return end
     if mode == "indices" and self:isEditLocked() then
@@ -716,11 +734,17 @@ function StockViewer:switchViewMode(mode)
     self._drag_code = nil
     self._drag_last_pos = nil
     self._picked_code = nil
+    self._idx_drag_code = nil
+    self._idx_drag_start_pos = nil
+    self._idx_drag_last_pos = nil
+    self._idx_picked_code = nil
     if mode == "indices" then
         self.edit_mode = false
         self._draft_pages = nil
         self._draft_dirty = false
         self._edit_locked = false
+    else
+        self.index_edit_mode = false
     end
     if self.plugin and self.plugin.setViewMode then
         self.plugin:setViewMode(mode)
@@ -910,6 +934,9 @@ function StockViewer:computeViewFingerprint()
     local parts = {
         tostring(self.view_mode),
         tostring(self.edit_mode),
+        tostring(self.index_edit_mode),
+        tostring(self._idx_drag_code or ""),
+        tostring(self._idx_picked_code or ""),
         tostring(self.error_msg or ""),
         tostring(self:hasAnyOpenMarketOnView()),
     }
@@ -1237,8 +1264,8 @@ function StockViewer:refreshQuotes(interactive)
                 local new_fp = self:computeViewFingerprint()
                 self._last_view_fp = new_fp
 
-                -- Skip expensive full widget rebuild & E-Ink flash on unchanged background ticks!
-                if interactive or need_full or (new_fp ~= prev_fp) then
+                -- Skip expensive full widget rebuild & E-Ink flash on unchanged background ticks or mid-drag!
+                if (not self._drag_code) and (not self._idx_drag_code) and (interactive or need_full or (new_fp ~= prev_fp)) then
                     self:rebuildAndRepaint(refresh_mode)
                 end
 
@@ -1263,7 +1290,9 @@ function StockViewer:refreshQuotes(interactive)
                 logger.warn("TWStock refresh failed:", self.error_msg)
                 local new_fp = self:computeViewFingerprint()
                 self._last_view_fp = new_fp
-                self:rebuildAndRepaint("ui")
+                if (not self._drag_code) and (not self._idx_drag_code) then
+                    self:rebuildAndRepaint("ui")
+                end
             end
 
             self:scheduleNextRefresh()
@@ -1297,7 +1326,30 @@ function StockViewer:openIndexPicker()
             mode = "indices",
             selected_codes = self:getSelectedIndices(),
             on_confirm = function(new_codes)
-                self.plugin:saveSelectedIndices(new_codes)
+                -- Preserve custom drag-reordered sequence for existing indices; append newly added ones
+                local keep_set = {}
+                for _, c in ipairs(new_codes or {}) do
+                    keep_set[c] = true
+                end
+                local merged = {}
+                local seen = {}
+                for _, c in ipairs(self:getSelectedIndices()) do
+                    if keep_set[c] and not seen[c] then
+                        seen[c] = true
+                        merged[#merged + 1] = c
+                    end
+                end
+                for _, c in ipairs(new_codes or {}) do
+                    if not seen[c] then
+                        seen[c] = true
+                        merged[#merged + 1] = c
+                    end
+                end
+                self.plugin:saveSelectedIndices(merged)
+                if self.plugin and self.plugin.markSettingsModified then
+                    self.plugin:markSettingsModified()
+                end
+                self._last_view_fp = nil
                 self:rebuildAndRepaint("ui")
                 self:refreshQuotes(true)
             end,
@@ -1904,11 +1956,160 @@ function StockViewer:reorderStockItemTo(from_code, to_code)
     return true
 end
 
-function StockViewer:onHoldDragStart(_, ges)
-    if self.view_mode ~= "stocks" or not self.edit_mode then
+function StockViewer:findRenderedIndexCardAt(abs_x, abs_y, allow_nearest)
+    if not abs_x or not abs_y then
+        return nil
+    end
+    local cards = self._rendered_index_cards
+    if not cards or #cards == 0 then
+        return nil
+    end
+
+    -- Prefer exact painted screen coordinates recorded by RowMeasureWrapper:paintTo
+    local has_screen_coords = false
+    for _, c in ipairs(cards) do
+        if type(c.screen_x) == "number" and type(c.screen_y) == "number"
+            and type(c.screen_w) == "number" and c.screen_w > 0
+            and type(c.screen_h) == "number" and c.screen_h > 0
+        then
+            has_screen_coords = true
+            break
+        end
+    end
+
+    if has_screen_coords then
+        for _, c in ipairs(cards) do
+            if type(c.screen_x) == "number" and type(c.screen_y) == "number"
+                and (c.screen_w or 0) > 0 and (c.screen_h or 0) > 0
+            then
+                if abs_x >= c.screen_x and abs_x <= (c.screen_x + c.screen_w)
+                    and abs_y >= c.screen_y and abs_y <= (c.screen_y + c.screen_h)
+                then
+                    return c
+                end
+            end
+        end
+        if allow_nearest then
+            local best, best_d2 = nil, math.huge
+            for _, c in ipairs(cards) do
+                if type(c.screen_x) == "number" and type(c.screen_y) == "number"
+                    and (c.screen_w or 0) > 0 and (c.screen_h or 0) > 0
+                then
+                    local cx = c.screen_x + c.screen_w * 0.5
+                    local cy = c.screen_y + c.screen_h * 0.5
+                    local dx = abs_x - cx
+                    local dy = abs_y - cy
+                    local d2 = dx * dx + dy * dy
+                    if d2 < best_d2 then
+                        best_d2 = d2
+                        best = c
+                    end
+                end
+            end
+            return best
+        end
+        return nil
+    end
+
+    -- Fallback for headless/unpainted layout geometry
+    local sc_x = (self.scroll_container and self.scroll_container.dimen and self.scroll_container.dimen.x) or 0
+    local sc_y = (self.scroll_container and self.scroll_container.dimen and (self.scroll_container.dimen.y or 0) > 0)
+        and self.scroll_container.dimen.y
+        or (self._scroll_top_y or 0)
+    local local_x = abs_x - sc_x
+    local local_y = abs_y - sc_y + self:getScrollOffsetY()
+    for _, c in ipairs(cards) do
+        if local_x >= c.x_offset and local_x <= (c.x_offset + c.w)
+            and local_y >= c.y_offset and local_y <= (c.y_offset + c.h)
+        then
+            return c
+        end
+    end
+    if allow_nearest then
+        local best, best_d2 = nil, math.huge
+        for _, c in ipairs(cards) do
+            local cx = c.x_offset + c.w * 0.5
+            local cy = c.y_offset + c.h * 0.5
+            local dx = local_x - cx
+            local dy = local_y - cy
+            local d2 = dx * dx + dy * dy
+            if d2 < best_d2 then
+                best_d2 = d2
+                best = c
+            end
+        end
+        return best
+    end
+    return nil
+end
+
+--- Tap an index card in index edit mode to pick it, then tap any target card to move it there.
+function StockViewer:togglePickIndexCard(code)
+    if not self.index_edit_mode or not code then return end
+    if self._idx_picked_code == nil then
+        self._idx_picked_code = code
+        self:rebuildAndRepaint("fast")
+        UIManager:forceRePaint()
+    elseif self._idx_picked_code == code then
+        self._idx_picked_code = nil
+        self:rebuildAndRepaint("ui")
+    else
+        local src = self._idx_picked_code
+        self._idx_picked_code = nil
+        self:reorderIndexCardTo(src, code)
+    end
+end
+
+--- Move market index `from_code` directly to the grid slot occupied by `to_code` and persist.
+function StockViewer:reorderIndexCardTo(from_code, to_code)
+    if not from_code or not to_code or from_code == to_code then
         return false
     end
+    local orig = self:getSelectedIndices()
+    local codes = {}
+    local from_idx, to_idx = nil, nil
+    for i, c in ipairs(orig) do
+        codes[i] = c
+        if c == from_code then from_idx = i end
+        if c == to_code then to_idx = i end
+    end
+    if not from_idx or not to_idx or from_idx == to_idx then
+        return false
+    end
+
+    local moved = table.remove(codes, from_idx)
+    table.insert(codes, to_idx, moved)
+    self.plugin:saveSelectedIndices(codes)
+    if self.plugin and self.plugin.markSettingsModified then
+        self.plugin:markSettingsModified()
+    end
+    self._last_view_fp = nil
+    self:rebuildAndRepaint("ui")
+    return true
+end
+
+function StockViewer:onHoldDragStart(_, ges)
     if not ges or not ges.pos then
+        return false
+    end
+
+    -- View 1 (大盤總覽): long-press drag reorder in index edit mode
+    if self.view_mode == "indices" and self.index_edit_mode then
+        local card = self:findRenderedIndexCardAt(ges.pos.x, ges.pos.y, false)
+        if not card or not card.code then
+            return false
+        end
+        self._idx_drag_code = card.code
+        self._idx_drag_start_pos = { x = ges.pos.x, y = ges.pos.y }
+        self._idx_drag_last_pos = { x = ges.pos.x, y = ges.pos.y }
+        self._idx_picked_code = nil
+        self:rebuildAndRepaint("fast")
+        UIManager:forceRePaint()
+        return true
+    end
+
+    -- View 2 (自選個股): long-press drag reorder in stock edit mode
+    if self.view_mode ~= "stocks" or not self.edit_mode then
         return false
     end
     local row = self:findRenderedRowAtY(ges.pos.y, false)
@@ -1925,6 +2126,17 @@ function StockViewer:onHoldDragStart(_, ges)
 end
 
 function StockViewer:onHoldDragMove(_, ges)
+    if self._idx_drag_code then
+        if ges and ges.pos then
+            self._idx_drag_last_pos = { x = ges.pos.x, y = ges.pos.y }
+        elseif ges and ges.relative and self._idx_drag_last_pos then
+            self._idx_drag_last_pos = {
+                x = self._idx_drag_last_pos.x + (ges.relative.x or 0),
+                y = self._idx_drag_last_pos.y + (ges.relative.y or 0),
+            }
+        end
+        return true
+    end
     if not self._drag_code then
         return false
     end
@@ -1940,6 +2152,36 @@ function StockViewer:onHoldDragMove(_, ges)
 end
 
 function StockViewer:onHoldDragEnd(_, ges)
+    if self._idx_drag_code then
+        local from_code = self._idx_drag_code
+        local start_pos = self._idx_drag_start_pos
+        local last_pos = self._idx_drag_last_pos
+        local drop_pos = (ges and ges.pos) or last_pos
+        -- On some Kindle drivers hold_release carries the initial hold coordinate while hold_pan tracked the real drop XY
+        if drop_pos and start_pos and last_pos then
+            local drop_moved = math.abs(drop_pos.x - start_pos.x) + math.abs(drop_pos.y - start_pos.y)
+            local last_moved = math.abs(last_pos.x - start_pos.x) + math.abs(last_pos.y - start_pos.y)
+            if drop_moved < 12 and last_moved >= 12 then
+                drop_pos = last_pos
+            end
+        end
+        self._idx_drag_code = nil
+        self._idx_drag_start_pos = nil
+        self._idx_drag_last_pos = nil
+
+        local target_card = drop_pos and self:findRenderedIndexCardAt(drop_pos.x, drop_pos.y, true) or nil
+        if target_card and target_card.code and target_card.code ~= from_code then
+            self._idx_picked_code = nil
+            self:reorderIndexCardTo(from_code, target_card.code)
+        else
+            -- Released on the same card: enter cross-screen 2-tap pick-and-drop mode (Kindle friendly!)
+            self._idx_picked_code = from_code
+            self:rebuildAndRepaint("fast")
+            UIManager:forceRePaint()
+        end
+        return true
+    end
+
     if not self._drag_code then
         return false
     end
@@ -2003,14 +2245,21 @@ end
 -- View 1: Market Indices Overview Card (with Embedded Intraday Mini Sparkline)
 --------------------------------------------------------------------------------
 
-function StockViewer:buildIndexCard(info, quote, card_w, has_alert)
+function StockViewer:buildIndexCard(info, quote, card_w, has_alert, order_idx)
+    local is_editing = (self.index_edit_mode == true)
+    local is_dragging = is_editing and (self._idx_drag_code == info.code)
+    local is_picked = is_editing and (self._idx_picked_code == info.code)
+    local is_moving = is_dragging or is_picked
+
     local pad_h = Screen:scaleBySize(10)
     local pad_v = Screen:scaleBySize(8)
-    local inner_w = card_w - pad_h * 2 - Size.border.default * 2
+    local border_sz = is_moving and math.max(Size.border.thick, Screen:scaleBySize(3)) or Size.border.default
+    local inner_w = card_w - pad_h * 2 - border_sz * 2
 
     local r_short = GlobalCatalog.REGION_SHORT[info.region] or info.region or ""
     local bell = has_alert and " 🔔" or ""
-    local title_str = string.format("[%s] %s%s", r_short, info.name, bell)
+    local prefix = is_editing and "≡ " or ""
+    local title_str = string.format("%s[%s] %s%s", prefix, r_short, info.name, bell)
 
     local price_str = quote and TwseApi.formatQuotePrice(quote, quote.price) or "--"
     local change_str = quote and TwseApi.formatQuoteChange(quote, quote.change) or "--"
@@ -2019,10 +2268,25 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert)
     local trend_color = getTrendColor(quote and quote.change)
 
     local is_live = TwseApi.isEntryActivelyTrading(info, quote)
-    local card_bg = is_live and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_GRAY_E
+    local card_bg = is_moving and Blitbuffer.COLOR_GRAY_D
+        or (is_live and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_GRAY_E)
 
     local time_hint = ""
-    if quote and quote.data_time and quote.data_time ~= "--" then
+    local time_fg = Blitbuffer.COLOR_DARK_GRAY
+    local time_bold = false
+    if is_dragging then
+        time_hint = "[拖曳中]"
+        time_fg = Blitbuffer.COLOR_BLACK
+        time_bold = true
+    elseif is_picked then
+        time_hint = "[點目標放置]"
+        time_fg = Blitbuffer.COLOR_BLACK
+        time_bold = true
+    elseif is_editing and order_idx then
+        time_hint = "#" .. tostring(order_idx)
+        time_fg = Blitbuffer.COLOR_DARK_GRAY
+        time_bold = true
+    elseif quote and quote.data_time and quote.data_time ~= "--" then
         time_hint = quote.data_time
         if is_live then
             local d_min = tonumber(quote.delay_min) or 0
@@ -2050,7 +2314,8 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert)
         bg_color = card_bg,
     }
 
-    local title_w = math.floor(inner_w * 0.56)
+    local title_ratio = is_moving and 0.62 or 0.56
+    local title_w = math.floor(inner_w * title_ratio)
     local time_w = inner_w - title_w
     local title_row = HorizontalGroup:new{
         align = "center",
@@ -2068,8 +2333,9 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert)
             dimen = Geom:new{ w = time_w, h = Screen:scaleBySize(22) },
             TextWidget:new{
                 text = time_hint,
-                face = Font:getFace("cfont", 10),
-                fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+                face = Font:getFace("cfont", is_moving and 11 or 10),
+                bold = time_bold,
+                fgcolor = time_fg,
                 max_width = time_w,
             },
         },
@@ -2099,9 +2365,9 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert)
 
     local card_frame = FrameContainer:new{
         width = card_w,
-        bordersize = Size.border.default,
+        bordersize = border_sz,
         radius = Size.radius.window,
-        color = Blitbuffer.COLOR_DARK_GRAY,
+        color = (is_moving or is_editing) and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY,
         background = card_bg,
         padding_left = pad_h,
         padding_right = pad_h,
@@ -2115,6 +2381,10 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert)
         bg_color = card_bg,
         show_parent = self,
         on_tap = function()
+            if self.index_edit_mode then
+                self:togglePickIndexCard(info.code)
+                return
+            end
             self:openStockDetail({
                 code = info.code,
                 ex = info.ex,
@@ -2130,6 +2400,7 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert)
 end
 
 function StockViewer:buildIndicesOverviewList(list_w, alerts)
+    self._rendered_index_cards = {}
     local selected_codes = self:getSelectedIndices()
     local infos = {}
     for _, code in ipairs(selected_codes) do
@@ -2146,39 +2417,62 @@ function StockViewer:buildIndicesOverviewList(list_w, alerts)
     local count = #infos
     local cols_per_row = (count == 1) and 1 or 2
     local gap = Screen:scaleBySize(10)
+    local row_gap = Screen:scaleBySize(8)
     local grid = VerticalGroup:new{ align = "left" }
+    local y_cursor = 0
 
     for start_i = 1, count, cols_per_row do
         local end_i = math.min(count, start_i + cols_per_row - 1)
         local row_cnt = end_i - start_i + 1
         local base_w = math.floor((list_w - gap * (cols_per_row - 1)) / cols_per_row)
 
+        if start_i > 1 then
+            grid[#grid + 1] = VerticalSpan:new{ width = row_gap }
+            y_cursor = y_cursor + row_gap
+        end
+
         local h_items = { align = "center" }
+        local x_cursor = 0
+        local row_max_h = 0
         for j = 0, row_cnt - 1 do
             if j > 0 then
                 h_items[#h_items + 1] = HorizontalSpan:new{ width = gap }
+                x_cursor = x_cursor + gap
             end
-            local info = infos[start_i + j]
+            local order_idx = start_i + j
+            local info = infos[order_idx]
             local cw = (row_cnt == cols_per_row and j == row_cnt - 1)
                 and (list_w - base_w * (cols_per_row - 1) - gap * (cols_per_row - 1))
                 or base_w
             local a = alerts[info.code]
             local has_a = (a ~= nil and (a.pct_threshold ~= nil or a.target_price ~= nil))
-            h_items[#h_items + 1] = self:buildIndexCard(info, self.indices[info.code], cw, has_a)
-        end
-        if start_i > 1 then
-            grid[#grid + 1] = VerticalSpan:new{ width = Screen:scaleBySize(8) }
+            local card_w_widget = self:buildIndexCard(info, self.indices[info.code], cw, has_a, order_idx)
+            local ch = card_w_widget:getSize().h
+            if ch > row_max_h then row_max_h = ch end
+
+            local card_meta = {
+                code = info.code,
+                order_idx = order_idx,
+                x_offset = x_cursor,
+                y_offset = y_cursor,
+                w = cw,
+                h = ch,
+                screen_x = nil,
+                screen_y = nil,
+                screen_w = nil,
+                screen_h = nil,
+            }
+            self._rendered_index_cards[#self._rendered_index_cards + 1] = card_meta
+            h_items[#h_items + 1] = RowMeasureWrapper:new{
+                content = card_w_widget,
+                row_meta = card_meta,
+            }
+            x_cursor = x_cursor + cw
         end
         grid[#grid + 1] = HorizontalGroup:new(h_items)
+        y_cursor = y_cursor + row_max_h
     end
 
-    grid[#grid + 1] = VerticalSpan:new{ width = Screen:scaleBySize(10) }
-    grid[#grid + 1] = TextWidget:new{
-        text = "提示：點選任一大盤卡片，即可檢視多週期走勢預測、K 線圖、相關新聞與到價提醒。",
-        face = Font:getFace("cfont", 13),
-        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-        max_width = list_w,
-    }
     return grid
 end
 
@@ -2741,9 +3035,22 @@ function StockViewer:buildUI()
             show_parent = self,
             callback = function() self:openIndexPicker() end,
         }
+        local idx_edit_btn = IconButton:new{
+            icon_name = "pencil",
+            icon_size = icon_sz,
+            preselect = self.index_edit_mode,
+            bordersize = Size.border.default,
+            radius = Size.radius.window,
+            padding_h = Screen:scaleBySize(9),
+            padding_v = pad_bv,
+            show_parent = self,
+            callback = function() self:toggleIndexEditMode() end,
+        }
         local rt = HorizontalGroup:new{
             align = "center",
             idx_pick_btn,
+            HorizontalSpan:new{ width = btn_gap },
+            idx_edit_btn,
             HorizontalSpan:new{ width = btn_gap },
             refresh_btn,
         }
@@ -2934,12 +3241,49 @@ function StockViewer:buildUI()
             dimen = Geom:new{ w = content_w, h = Size.line.medium },
         }
         top_blocks[#top_blocks + 1] = sep
-        top_blocks[#top_blocks + 1] = VerticalSpan:new{ width = Screen:scaleBySize(8) }
-        fixed_top_h = fixed_top_h + Size.line.medium + Screen:scaleBySize(8)
-        scroll_h = math.max(Screen:scaleBySize(140), screen_h - pad_v * 2 - fixed_top_h - footer_total_h)
+        top_blocks[#top_blocks + 1] = VerticalSpan:new{ width = Screen:scaleBySize(6) }
+        fixed_top_h = fixed_top_h + Size.line.medium + Screen:scaleBySize(6)
 
+        if self.index_edit_mode then
+            local hint_txt
+            if self._idx_drag_code then
+                local d_info = GlobalCatalog.getIndexInfo(self._idx_drag_code)
+                hint_txt = string.format("拖曳「%s」中：放開手指即移至目標位置", d_info and d_info.name or self._idx_drag_code)
+            elseif self._idx_picked_code then
+                local p_info = GlobalCatalog.getIndexInfo(self._idx_picked_code)
+                hint_txt = string.format("已選取「%s」：請點選目標大盤卡片放置（再點自己取消）", p_info and p_info.name or self._idx_picked_code)
+            else
+                hint_txt = "大盤排序中：長按拖曳卡片，或點選卡片→點目標位置移動；再點鉛筆完成"
+            end
+            local b_pad_h = Screen:scaleBySize(8)
+            local b_pad_v = Screen:scaleBySize(5)
+            local banner = FrameContainer:new{
+                width = content_w,
+                bordersize = Size.border.thin,
+                radius = Size.radius.button,
+                color = Blitbuffer.COLOR_BLACK,
+                background = Blitbuffer.COLOR_GRAY_E,
+                padding_left = b_pad_h,
+                padding_right = b_pad_h,
+                padding_top = b_pad_v,
+                padding_bottom = b_pad_v,
+                TextWidget:new{
+                    text = hint_txt,
+                    face = Font:getFace("cfont", 13),
+                    bold = true,
+                    fgcolor = Blitbuffer.COLOR_BLACK,
+                    max_width = content_w - b_pad_h * 2 - Size.border.thin * 2,
+                },
+            }
+            top_blocks[#top_blocks + 1] = banner
+            top_blocks[#top_blocks + 1] = VerticalSpan:new{ width = Screen:scaleBySize(6) }
+            fixed_top_h = fixed_top_h + banner:getSize().h + Screen:scaleBySize(6)
+        end
+
+        scroll_h = math.max(Screen:scaleBySize(140), screen_h - pad_v * 2 - fixed_top_h - footer_total_h)
         scroll_body = self:buildIndicesOverviewList(inner_scroll_w, alerts)
     else
+        self._rendered_index_cards = {}
         local page_tabs = self:buildPageTabsBar(content_w)
         top_blocks[#top_blocks + 1] = page_tabs
         top_blocks[#top_blocks + 1] = VerticalSpan:new{ width = Screen:scaleBySize(6) }

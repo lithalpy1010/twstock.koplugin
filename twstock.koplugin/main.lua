@@ -432,7 +432,7 @@ function TwStock:confirmLeaveIfUnexported(on_proceed_leave)
     if ok_bd and ButtonDialog then
         local dlg
         dlg = ButtonDialog:new{
-            title = "設定內容（自選頁面或國際同業類別）已有變動，尚未執行「匯出設定」，請確認：",
+            title = "設定內容已有變動，尚未執行「匯出設定」，請確認：",
             buttons = {
                 {
                     {

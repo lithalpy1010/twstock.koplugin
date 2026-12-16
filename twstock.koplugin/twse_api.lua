@@ -1714,28 +1714,72 @@ function TwseApi._fetchYahooBase(symbol, code, ex, is_intraday)
     }, nil
 end
 
---- Filter a multi-day 5m array down to the latest complete trading session (handles overnight US sessions across midnight).
-local function extractLatestSession(all_pts)
+local function getSessionElapsedMin(pt, sess)
+    if type(pt) ~= "table" or type(sess) ~= "table" or type(sess.start_min) ~= "number" then
+        return nil
+    end
+    local hh, mm = tostring(pt.label or ""):match("(%d+):(%d+)")
+    if not hh or not mm then return nil end
+    local pm = tonumber(hh) * 60 + tonumber(mm)
+    return (pm - sess.start_min) % (24 * 60)
+end
+
+--- Filter a multi-day 5m array down to the latest complete trading session
+-- (handles overnight US sessions across midnight AND 23-hour CME US futures with 1-hour daily maintenance breaks).
+local function extractLatestSession(all_pts, sess)
     local n = #all_pts
     if n == 0 then return {} end
 
-    -- Prefer timestamp-gap segmentation (> 4 hours = session break, preserves 1-1.5h lunch breaks & US midnight crossing)
-    if all_pts[n].t then
-        local start_i = n
+    local dur_min = (type(sess) == "table" and type(sess.duration_min) == "number") and sess.duration_min or nil
+    local is_long_session = (dur_min ~= nil and dur_min >= 20 * 60)
+    -- 23h CME futures only pause 60 min daily (17:00-18:00 ET); standard markets may have 1-1.5h lunch breaks
+    local gap_sec = is_long_session and (45 * 60) or (4 * 3600)
+    local max_span_sec = dur_min and ((dur_min + 45) * 60) or (23.5 * 3600)
+
+    local function sliceSessionEndingAt(end_idx)
+        local last_t = all_pts[end_idx].t
+        local start_i = end_idx
         while start_i > 1 do
-            local prev_t = all_pts[start_i - 1].t
-            local cur_t = all_pts[start_i].t
-            if prev_t and cur_t and (cur_t - prev_t) > 4 * 3600 then
-                break
+            local prev_pt = all_pts[start_i - 1]
+            local cur_pt = all_pts[start_i]
+            local prev_t = prev_pt.t
+            local cur_t = cur_pt.t
+            if prev_t and cur_t then
+                if last_t and (last_t - prev_t) > max_span_sec then
+                    break
+                end
+                if (cur_t - prev_t) > gap_sec then
+                    break
+                end
+                if is_long_session then
+                    local prev_el = getSessionElapsedMin(prev_pt, sess)
+                    local cur_el = getSessionElapsedMin(cur_pt, sess)
+                    if prev_el and cur_el and prev_el > cur_el + 120 then
+                        break
+                    end
+                end
             end
             start_i = start_i - 1
         end
         local session = {}
-        for i = start_i, n do
+        for i = start_i, end_idx do
             session[#session + 1] = all_pts[i]
         end
+        return session, start_i
+    end
+
+    -- Prefer timestamp-gap & session-window segmentation
+    if all_pts[n].t then
+        local session, start_i = sliceSessionEndingAt(n)
         if #session >= 2 then
             return session
+        end
+        -- If a brand-new 23h futures session literally has only 1 bar so far, show the just-completed session cleanly
+        if start_i > 1 then
+            local prev_sess = sliceSessionEndingAt(start_i - 1)
+            if #prev_sess >= 2 then
+                return prev_sess
+            end
         end
     end
 
@@ -1936,6 +1980,13 @@ function TwseApi.fetchChartSeries(code, ex, timeframe, live_quote, force_refresh
         }
     end
 
+    local ref_ts = (model_pts[#model_pts] and model_pts[#model_pts].t) or os.time()
+    local sess_spec = is_intraday and TwseApi.getMarketSessionSpec({
+        code = code,
+        ex = ex,
+        region = live_quote and live_quote.region or nil,
+    }, ref_ts) or nil
+
     local display_pts
     if is_intraday then
         if base_data.display_override then
@@ -1945,7 +1996,7 @@ function TwseApi.fetchChartSeries(code, ex, timeframe, live_quote, force_refresh
                 display_pts[i] = { t = p.t, day_key = p.day_key, label = p.label, close = p.close }
             end
         else
-            display_pts = extractLatestSession(model_pts)
+            display_pts = extractLatestSession(model_pts, sess_spec)
         end
     elseif is_5d then
         if code == TwseApi.INDEX_OTC then
@@ -1977,14 +2028,9 @@ function TwseApi.fetchChartSeries(code, ex, timeframe, live_quote, force_refresh
     local is_idx = base_data.is_index
         or (live_quote and live_quote.is_index)
         or (code:sub(1, 1) == "^")
+        or (code:match("=F$") ~= nil)
         or (code == TwseApi.INDEX_TXF_NIGHT)
         or (code == TwseApi.INDEX_TOPIX)
-    local ref_ts = (display_pts[#display_pts] and display_pts[#display_pts].t) or os.time()
-    local sess_spec = is_intraday and TwseApi.getMarketSessionSpec({
-        code = code,
-        ex = ex,
-        region = live_quote and live_quote.region or nil,
-    }, ref_ts) or nil
 
     local series = {
         code = code,

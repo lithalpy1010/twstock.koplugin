@@ -563,11 +563,14 @@ function ChartWidget:_paintChartRaw(bb, x, y, w, h)
     local line_thick = math.max(2, math.floor(Screen:scaleBySize(2.2)))
 
     for i = 2, n do
-        local x0 = histIdxToX(i - 1)
-        local y0 = valToY(points[i - 1].close)
-        local x1 = histIdxToX(i)
-        local y1 = valToY(points[i].close)
-        drawLine(bb, x0, y0, x1, y1, line_color, line_thick, nil, nil, px, py, pw, ph)
+        -- Defense-in-depth: never draw a horizontal wrap-back line if upstream timestamps cross a session boundary
+        if not (pt_fracs and pt_fracs[i] < pt_fracs[i - 1] - 0.1) then
+            local x0 = histIdxToX(i - 1)
+            local y0 = valToY(points[i - 1].close)
+            local x1 = histIdxToX(i)
+            local y1 = valToY(points[i].close)
+            drawLine(bb, x0, y0, x1, y1, line_color, line_thick, nil, nil, px, py, pw, ph)
+        end
     end
 
     -- Solid marker dot at the latest real price
@@ -616,7 +619,7 @@ function ChartWidget:_paintChartRaw(bb, x, y, w, h)
             padding = 0,
         }
         local fx_center = split_x + math.floor((fc_w - fc_lbl:getSize().w) / 2)
-        fc_lbl_x = clamp(fx_center, px + 2, px + pw - fc_lbl:getSize().w)
+        fc_lbl_x = clamp(fx_center, px + 2, x + w - fc_lbl:getSize().w - Screen:scaleBySize(2))
     end
 
     x_lbl_start:paintTo(bb, px, label_y)
@@ -625,8 +628,8 @@ function ChartWidget:_paintChartRaw(bb, x, y, w, h)
         x_lbl_mid:paintTo(bb, mid_x, label_y)
     end
 
-    local end_right_limit = fc_lbl_x and (fc_lbl_x - Screen:scaleBySize(4)) or (px + session_w)
-    local end_x = math.min(px + session_w, end_right_limit) - x_lbl_end:getSize().w
+    local end_right_limit = fc_lbl_x and (fc_lbl_x - Screen:scaleBySize(4)) or (px + session_w - Screen:scaleBySize(2))
+    local end_x = math.min(px + session_w - Screen:scaleBySize(2), end_right_limit) - x_lbl_end:getSize().w
     if end_x > mid_x + x_lbl_mid:getSize().w + Screen:scaleBySize(4) then
         x_lbl_end:paintTo(bb, end_x, label_y)
     end
