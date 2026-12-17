@@ -194,6 +194,45 @@ local function renderVectorIconRaw(icon_name, bb, x, y, s, fg, bg)
         local base_x = x + s * 0.37
         local ah = s * 0.20
         paintFilledTriangle(bb, tip_x, top_y, base_x, top_y - ah, base_x, top_y + ah, fg, x, y, s, s)
+
+    elseif icon_name == "search" then
+        -- Crisp magnifying glass icon (circular lens + diagonal handle)
+        local cx = x + s * 0.42
+        local cy = y + s * 0.42
+        local r = s * 0.26
+        local stroke_r = math.max(1.2, s * 0.08)
+        local steps = math.max(24, math.min(56, math.floor(s * 1.1)))
+        for i = 0, steps do
+            local ang = (2 * math.pi) * (i / steps)
+            paintDisc(bb, cx + math.cos(ang) * r, cy + math.sin(ang) * r, stroke_r, fg, x, y, s, s)
+        end
+        local h_start = r * 0.72
+        paintThickLine(bb, cx + h_start, cy + h_start, x + s * 0.85, y + s * 0.85, math.max(1.6, s * 0.10), fg, x, y, s, s)
+
+    elseif icon_name == "undo" then
+        -- Crisp counter-clockwise curved undo arrow icon
+        local stroke_r = math.max(1.2, s * 0.085)
+        local cx = x + s * 0.54
+        local cy = y + s * 0.58
+        local r = s * 0.30
+
+        -- Draw arc from bottom-right (~55 deg) counter-clockwise over top to upper-left (~215 deg)
+        local a_start = math.rad(55)
+        local a_end = math.rad(-145)
+        local steps = math.max(24, math.min(52, math.floor(s * 0.9)))
+        for i = 0, steps do
+            local ang = a_start + (a_end - a_start) * (i / steps)
+            paintDisc(bb, cx + math.cos(ang) * r, cy + math.sin(ang) * r, stroke_r, fg, x, y, s, s)
+        end
+
+        -- Bold triangular arrowhead at upper-left pointing down-left
+        local tip_x = cx + math.cos(a_end) * r - s * 0.09
+        local tip_y = cy + math.sin(a_end) * r + s * 0.07
+        local p1x = tip_x + s * 0.03
+        local p1y = tip_y - s * 0.27
+        local p2x = tip_x + s * 0.28
+        local p2y = tip_y - s * 0.01
+        paintFilledTriangle(bb, tip_x, tip_y, p1x, p1y, p2x, p2y, fg, x, y, s, s)
     end
 end
 

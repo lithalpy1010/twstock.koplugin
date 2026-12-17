@@ -491,27 +491,60 @@ function StockViewer:onShow()
     return true
 end
 
+local function cloneSinglePage(p)
+    local items = {}
+    for _, it in ipairs((p and p.items) or {}) do
+        items[#items + 1] = {
+            code = it.code,
+            ex = it.ex,
+            name = it.name,
+            region = it.region,
+            currency = it.currency,
+            decimals = it.decimals,
+            is_global = it.is_global,
+        }
+    end
+    return {
+        name = p and p.name or "",
+        items = items,
+    }
+end
+
 local function clonePages(pages)
     local out = {}
     for i, p in ipairs(pages or {}) do
-        local items = {}
-        for _, it in ipairs(p.items or {}) do
-            items[#items + 1] = {
-                code = it.code,
-                ex = it.ex,
-                name = it.name,
-                region = it.region,
-                currency = it.currency,
-                decimals = it.decimals,
-                is_global = it.is_global,
-            }
-        end
-        out[i] = {
-            name = p.name,
-            items = items,
-        }
+        out[i] = cloneSinglePage(p)
     end
     return out
+end
+
+local function singlePageEqual(a, b)
+    if (a and a.name or "") ~= (b and b.name or "") then
+        return false
+    end
+    local ia = (a and a.items) or {}
+    local ib = (b and b.items) or {}
+    if #ia ~= #ib then
+        return false
+    end
+    for i = 1, #ia do
+        if ia[i].code ~= ib[i].code or ia[i].ex ~= ib[i].ex or ia[i].name ~= ib[i].name then
+            return false
+        end
+    end
+    return true
+end
+
+local function pagesEqual(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then
+        return false
+    end
+    for i = 1, #a do
+        if not singlePageEqual(a[i], b[i]) then
+            return false
+        end
+    end
+    return true
 end
 
 function StockViewer:getPages()
@@ -553,16 +586,19 @@ function StockViewer:getGlobalPeers()
 end
 
 function StockViewer:isEditLocked()
-    return self.view_mode == "stocks" and self.edit_mode == true and self._edit_locked == true
+    return false
 end
 
 function StockViewer:syncDraftFromPlugin()
     if self.edit_mode then
-        self._draft_pages = clonePages(self.plugin:getPages())
+        local cur = self.plugin:getPages()
+        self._draft_pages = clonePages(cur)
+        self._page_snapshots = clonePages(cur)
         self._draft_dirty = false
         self._edit_locked = false
     else
         self._draft_pages = nil
+        self._page_snapshots = nil
         self._draft_dirty = false
         self._edit_locked = false
     end
@@ -571,69 +607,93 @@ end
 function StockViewer:commitPageDraft(pages)
     if self.edit_mode then
         self._draft_pages = pages
-        self._draft_dirty = true
-        self._edit_locked = true
+        if self._page_snapshots then
+            self._draft_dirty = not pagesEqual(self._draft_pages, self._page_snapshots)
+        else
+            self._draft_dirty = true
+        end
     else
         self.plugin:savePages(pages)
+        if self.plugin and self.plugin.markSettingsModified then
+            self.plugin:markSettingsModified()
+        end
     end
 end
 
 function StockViewer:enterStockEditMode()
     self.edit_mode = true
-    self._draft_pages = clonePages(self.plugin:getPages())
+    local cur = self.plugin:getPages()
+    self._draft_pages = clonePages(cur)
+    self._page_snapshots = clonePages(cur)
     self._draft_dirty = false
-    self._edit_locked = true
+    self._edit_locked = false
     self._drag_code = nil
     self._drag_last_pos = nil
     self._picked_code = nil
     self:rebuildAndRepaint("ui")
 end
 
---- Apply pending edits in 自選個股 edit mode and remain in 自選個股 edit mode (Fig23).
-function StockViewer:applyStockEditMode()
-    if not self.edit_mode then return end
-    local had_changes = self._draft_dirty
-    if self._draft_pages then
-        self.plugin:savePages(self._draft_pages)
+--- Undo (復原) ONLY the active page's changes back to its snapshot at edit-mode entry, staying in edit mode (fig35).
+function StockViewer:undoActivePageEdits()
+    if not self.edit_mode or not self._draft_pages or not self._page_snapshots then return end
+    local p_idx = self:getActivePageIndex()
+    local snap = self._page_snapshots[p_idx]
+    if not snap then return end
+    if singlePageEqual(self._draft_pages[p_idx], snap) then
+        UIManager:show(InfoMessage:new{
+            text = "本頁目前無變動可復原",
+            timeout = 1.5,
+        })
+        return
     end
-    if had_changes and self.plugin and self.plugin.markSettingsModified then
-        self.plugin:markSettingsModified()
-    end
-    self._draft_pages = clonePages(self.plugin:getPages())
-    self._draft_dirty = false
-    self._edit_locked = false
+    self._draft_pages[p_idx] = cloneSinglePage(snap)
+    self._draft_dirty = not pagesEqual(self._draft_pages, self._page_snapshots)
     self._drag_code = nil
     self._drag_last_pos = nil
     self._picked_code = nil
     self:rebuildAndRepaint("ui")
     UIManager:show(InfoMessage:new{
-        text = had_changes and "已套用變更（可繼續編輯其他頁面或點鉛筆結束編輯）" or "已解除鎖定（可繼續編輯或點鉛筆結束編輯）",
-        timeout = 1.8,
+        text = string.format("已復原「%s」的變動", snap.name or ("頁面 " .. tostring(p_idx))),
+        timeout = 1.5,
     })
-    -- Fetch quotes for any newly added tickers lacking quote data
-    local need_fetch = false
-    local page = self:getActivePage()
-    for _, it in ipairs(page and page.items or {}) do
-        if it.code and not self.quotes[it.code] then
-            need_fetch = true
-            break
-        end
-    end
-    if need_fetch then
-        self:refreshQuotes(true)
-    end
 end
 
---- Discard uncommitted edits in 自選個股 edit mode and remain in 自選個股 edit mode (Fig23).
-function StockViewer:cancelStockEditMode()
+--- Auto-exit stock edit mode and stage all 8 pages' changes into plugin settings (no export popup until X exit).
+function StockViewer:commitAndExitStockEditMode(silent_no_repaint)
     if not self.edit_mode then return end
-    self._draft_pages = clonePages(self.plugin:getPages())
+    local had_changes = self._draft_dirty
+    if (not had_changes) and self._draft_pages and self._page_snapshots then
+        had_changes = not pagesEqual(self._draft_pages, self._page_snapshots)
+    end
+    if had_changes and self._draft_pages then
+        self.plugin:savePages(self._draft_pages)
+        if self.plugin and self.plugin.markSettingsModified then
+            self.plugin:markSettingsModified()
+        end
+    end
+    self.edit_mode = false
+    self._draft_pages = nil
+    self._page_snapshots = nil
     self._draft_dirty = false
     self._edit_locked = false
     self._drag_code = nil
     self._drag_last_pos = nil
     self._picked_code = nil
-    self:rebuildAndRepaint("ui")
+    if not silent_no_repaint then
+        self:rebuildAndRepaint("ui")
+        -- Fetch quotes for any newly added tickers on active page lacking quote data
+        local need_fetch = false
+        local page = self:getActivePage()
+        for _, it in ipairs(page and page.items or {}) do
+            if it.code and not self.quotes[it.code] then
+                need_fetch = true
+                break
+            end
+        end
+        if need_fetch then
+            self:refreshQuotes(true)
+        end
+    end
 end
 
 function StockViewer:tryToggleEditMode()
@@ -641,28 +701,7 @@ function StockViewer:tryToggleEditMode()
         self:enterStockEditMode()
         return
     end
-    if self:isEditLocked() then
-        UIManager:show(InfoMessage:new{
-            text = "編輯模式中，請先按下方「套用」或「取消」。",
-            timeout = 2,
-        })
-        return
-    end
-    local function doExitEdit()
-        self.edit_mode = false
-        self._draft_pages = nil
-        self._draft_dirty = false
-        self._edit_locked = false
-        self._drag_code = nil
-        self._drag_last_pos = nil
-        self._picked_code = nil
-        self:rebuildAndRepaint("ui")
-    end
-    if self.plugin and self.plugin.confirmLeaveIfUnexported then
-        self.plugin:confirmLeaveIfUnexported(doExitEdit)
-    else
-        doExitEdit()
-    end
+    self:commitAndExitStockEditMode(false)
 end
 
 function StockViewer:getPeerDisplayMode()
@@ -716,17 +755,15 @@ function StockViewer:toggleIndexEditMode()
     self._idx_drag_last_pos = nil
     self._idx_picked_code = nil
     self._last_view_fp = nil
-    self:rebuildAndRepaint("ui")
+    -- Full E-Ink waveform refresh when leaving index edit mode to eliminate Scribe ghosting (fig34)
+    self:rebuildAndRepaint(self.index_edit_mode and "ui" or "full")
 end
 
 function StockViewer:switchViewMode(mode)
     if mode ~= "indices" and mode ~= "stocks" then return end
-    if mode == "indices" and self:isEditLocked() then
-        UIManager:show(InfoMessage:new{
-            text = "編輯模式中，請先按下方「套用」或「取消」。",
-            timeout = 2,
-        })
-        return
+    if mode == "indices" and self.edit_mode then
+        -- Fig35: Auto-exit edit mode and stage all 8 pages' changes before switching to 大盤總覽
+        self:commitAndExitStockEditMode(true)
     end
     self:cancelActiveFetch()
     self._last_view_fp = nil
@@ -738,12 +775,7 @@ function StockViewer:switchViewMode(mode)
     self._idx_drag_start_pos = nil
     self._idx_drag_last_pos = nil
     self._idx_picked_code = nil
-    if mode == "indices" then
-        self.edit_mode = false
-        self._draft_pages = nil
-        self._draft_dirty = false
-        self._edit_locked = false
-    else
+    if mode ~= "indices" then
         self.index_edit_mode = false
     end
     if self.plugin and self.plugin.setViewMode then
@@ -1359,14 +1391,11 @@ function StockViewer:openIndexPicker()
     end)
 end
 
---- Open Fig21/Fig22 Catalog Browser & Category Editor from top-left 「國際同業」 toolbar button.
+--- Open Catalog Browser & Category Editor from top-left 「國際同業」 toolbar button.
 function StockViewer:openCatalogBrowser()
-    if self:isEditLocked() then
-        UIManager:show(InfoMessage:new{
-            text = "編輯模式中，請先按下方「套用」或「取消」。",
-            timeout = 2,
-        })
-        return
+    if self.edit_mode then
+        -- Fig35: Auto-exit edit mode and stage all 8 pages' changes before entering 國際同業
+        self:commitAndExitStockEditMode(false)
     end
     UIManager:nextTick(function()
         if self._closed then return end
@@ -2084,7 +2113,8 @@ function StockViewer:reorderIndexCardTo(from_code, to_code)
         self.plugin:markSettingsModified()
     end
     self._last_view_fp = nil
-    self:rebuildAndRepaint("ui")
+    -- Full E-Ink waveform refresh eliminates ghosting from old sparklines/numbers on Kindle Scribe (fig34)
+    self:rebuildAndRepaint("full")
     return true
 end
 
@@ -2521,8 +2551,9 @@ end
 
 function StockViewer:buildEditPanel(content_w)
     local pad_h = Screen:scaleBySize(10)
-    local pad_v = Screen:scaleBySize(8)
+    local pad_v = Screen:scaleBySize(7)
     local gap = Screen:scaleBySize(6)
+    local inner_w = content_w - pad_h * 2 - Size.border.default * 2
 
     local function makeBtn(txt, bold, cb)
         return Button:new{
@@ -2531,8 +2562,8 @@ function StockViewer:buildEditPanel(content_w)
             text_font_bold = bold or false,
             bordersize = Size.border.default,
             radius = Size.radius.button,
-            padding_h = Screen:scaleBySize(10),
-            padding_v = Screen:scaleBySize(6),
+            padding_h = Screen:scaleBySize(9),
+            padding_v = Screen:scaleBySize(5),
             show_parent = self,
             callback = cb,
         }
@@ -2541,40 +2572,59 @@ function StockViewer:buildEditPanel(content_w)
     local add_tw_btn = makeBtn("+ 新增台股", true, function() self:openAddStockDialog() end)
     local add_gl_btn = makeBtn("+ 國際同業", false, function() self:openPeerPicker() end)
     local rename_btn = makeBtn("頁面改名", false, function() self:openRenamePageDialog() end)
-    local export_btn = makeBtn("匯出設定", false, function()
-        if self._draft_dirty and self._draft_pages then
-            self.plugin:savePages(self._draft_pages)
-            self._draft_pages = clonePages(self.plugin:getPages())
-            self._draft_dirty = false
-            self._edit_locked = false
-        end
-        UIManager:nextTick(function() self.plugin:openExportDialog() end)
-    end)
-    local import_btn = makeBtn("匯入還原", false, function()
-        UIManager:nextTick(function()
-            self.plugin:openImportDialog(function(ok)
-                if ok then
-                    self:syncDraftFromPlugin()
-                    self:rebuildAndRepaint("ui")
-                end
-            end)
-        end)
-    end)
+    local icon_sz = Screen:scaleBySize(20)
+    local search_btn = IconButton:new{
+        icon_name = "search",
+        icon_size = icon_sz,
+        bordersize = Size.border.default,
+        radius = Size.radius.button,
+        padding_h = Screen:scaleBySize(8),
+        padding_v = Screen:scaleBySize(5),
+        show_parent = self,
+        callback = function() self:openQuickSymbolSearchDialog() end,
+    }
+    local undo_btn = IconButton:new{
+        icon_name = "undo",
+        icon_size = icon_sz,
+        bordersize = Size.border.default,
+        radius = Size.radius.button,
+        padding_h = Screen:scaleBySize(8),
+        padding_v = Screen:scaleBySize(5),
+        show_parent = self,
+        callback = function() self:undoActivePageEdits() end,
+    }
 
-    local row1 = HorizontalGroup:new{
-        align = "center",
-        add_tw_btn,
-        HorizontalSpan:new{ width = gap },
-        add_gl_btn,
-        HorizontalSpan:new{ width = gap },
-        rename_btn,
-    }
-    local row2 = HorizontalGroup:new{
-        align = "center",
-        export_btn,
-        HorizontalSpan:new{ width = gap },
-        import_btn,
-    }
+    -- Pack onto 1 row (fig35), wrapping cleanly only on unusually narrow screens
+    local all_btns = { add_tw_btn, add_gl_btn, rename_btn, search_btn, undo_btn }
+    local rows_vg = VerticalGroup:new{ align = "left" }
+    local cur_row = { align = "center" }
+    local cur_w = 0
+    local row_cnt = 0
+    for _, b in ipairs(all_btns) do
+        local bw = b:getSize().w
+        if cur_w > 0 and (cur_w + gap + bw) > inner_w then
+            if row_cnt > 0 then
+                rows_vg[#rows_vg + 1] = VerticalSpan:new{ width = Screen:scaleBySize(6) }
+            end
+            rows_vg[#rows_vg + 1] = HorizontalGroup:new(cur_row)
+            row_cnt = row_cnt + 1
+            cur_row = { align = "center", b }
+            cur_w = bw
+        else
+            if cur_w > 0 then
+                cur_row[#cur_row + 1] = HorizontalSpan:new{ width = gap }
+                cur_w = cur_w + gap
+            end
+            cur_row[#cur_row + 1] = b
+            cur_w = cur_w + bw
+        end
+    end
+    if #cur_row > 0 then
+        if row_cnt > 0 then
+            rows_vg[#rows_vg + 1] = VerticalSpan:new{ width = Screen:scaleBySize(6) }
+        end
+        rows_vg[#rows_vg + 1] = HorizontalGroup:new(cur_row)
+    end
 
     return FrameContainer:new{
         width = content_w,
@@ -2586,12 +2636,7 @@ function StockViewer:buildEditPanel(content_w)
         padding_right = pad_h,
         padding_top = pad_v,
         padding_bottom = pad_v,
-        VerticalGroup:new{
-            align = "left",
-            row1,
-            VerticalSpan:new{ width = Screen:scaleBySize(6) },
-            row2,
-        },
+        rows_vg,
     }
 end
 
@@ -2687,7 +2732,6 @@ function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert,
     local name_str, sub_str
     local indent_px = 0
     if is_gl then
-        local cur_tag = (quote and quote.currency) or entry.currency or (cat and cat.currency) or "USD"
         if indent_foreign then
             -- Mode 1: Shift foreign stock name clearly to the right as related reference under TW stock
             indent_px = Screen:scaleBySize(22)
@@ -2695,16 +2739,15 @@ function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert,
         else
             name_str = string.format("%s[%s] %s", bell_prefix, r_short, raw_name)
         end
-        sub_str = entry.code .. " · " .. cur_tag
+        sub_str = entry.code or ""
     else
         name_str = bell_prefix .. raw_name
-        sub_str = entry.code
-    end
-
-    if is_dragging then
-        sub_str = sub_str .. " [拖曳中]"
-    elseif is_picked then
-        sub_str = sub_str .. " [點目標列放置]"
+        sub_str = entry.code or ""
+        if is_dragging then
+            sub_str = sub_str .. " [拖曳中]"
+        elseif is_picked then
+            sub_str = sub_str .. " [點目標列放置]"
+        end
     end
 
     local price_str = quote and (is_gl and TwseApi.formatQuotePrice(quote, quote.price) or TwseApi.formatPrice(quote.price, false)) or "--"
@@ -2722,22 +2765,73 @@ function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert,
     local trend_color = is_moving and Blitbuffer.COLOR_WHITE or getTrendColor(quote and quote.change)
     local name_avail_w = math.max(Screen:scaleBySize(40), cols.name - indent_px - Screen:scaleBySize(4))
 
-    local name_inner = VerticalGroup:new{
-        align = "left",
-        TextWidget:new{
-            text = name_str,
-            face = Font:getFace("cfont", is_gl and indent_foreign and 16 or 17),
-            bold = is_moving or (not (is_gl and indent_foreign)),
-            fgcolor = primary_fg,
-            max_width = name_avail_w,
-        },
-        TextWidget:new{
-            text = sub_str,
-            face = Font:getFace("cfont", 12),
-            fgcolor = sub_fg,
-            max_width = name_avail_w,
-        },
-    }
+    local name_inner
+    if is_gl then
+        -- Fig35: International peer shows ONLY ticker code (no currency) right after the stock name
+        local show_code_after = (sub_str ~= "" and raw_name ~= sub_str)
+        local line1
+        if show_code_after then
+            local code_gap = Screen:scaleBySize(5)
+            local code_tw = TextWidget:new{
+                text = sub_str,
+                face = Font:getFace("cfont", 12),
+                fgcolor = sub_fg,
+            }
+            local code_w = code_tw:getSize().w
+            local name_max_w = math.max(Screen:scaleBySize(40), name_avail_w - code_w - code_gap)
+            line1 = HorizontalGroup:new{
+                align = "bottom",
+                TextWidget:new{
+                    text = name_str,
+                    face = Font:getFace("cfont", indent_foreign and 16 or 17),
+                    bold = is_moving or (not indent_foreign),
+                    fgcolor = primary_fg,
+                    max_width = name_max_w,
+                },
+                HorizontalSpan:new{ width = code_gap },
+                code_tw,
+            }
+        else
+            line1 = TextWidget:new{
+                text = name_str,
+                face = Font:getFace("cfont", indent_foreign and 16 or 17),
+                bold = is_moving or (not indent_foreign),
+                fgcolor = primary_fg,
+                max_width = name_avail_w,
+            }
+        end
+        if is_dragging or is_picked then
+            name_inner = VerticalGroup:new{
+                align = "left",
+                line1,
+                TextWidget:new{
+                    text = is_dragging and "[拖曳中]" or "[點目標列放置]",
+                    face = Font:getFace("cfont", 11),
+                    fgcolor = sub_fg,
+                    max_width = name_avail_w,
+                },
+            }
+        else
+            name_inner = line1
+        end
+    else
+        name_inner = VerticalGroup:new{
+            align = "left",
+            TextWidget:new{
+                text = name_str,
+                face = Font:getFace("cfont", 17),
+                bold = true,
+                fgcolor = primary_fg,
+                max_width = name_avail_w,
+            },
+            TextWidget:new{
+                text = sub_str,
+                face = Font:getFace("cfont", 12),
+                fgcolor = sub_fg,
+                max_width = name_avail_w,
+            },
+        }
+    end
 
     local name_cell_content = name_inner
     if indent_px > 0 then
@@ -3127,98 +3221,47 @@ function StockViewer:buildUI()
     end
 
     -- 3. Footer Bar (built early so we know exact scroll_h for full-height empty-page gray fill)
-    local footer_row, foot_h
-    if (not is_idx_view) and self.edit_mode then
-        -- Fig23 edit mode footer: [代號搜尋] [取消] [套用] (matching Fig22)
-        local gap_b = Screen:scaleBySize(8)
-        local search_btn = Button:new{
-            text = "代號搜尋",
-            text_font_size = 15,
-            bordersize = Size.border.default,
-            radius = Size.radius.window,
-            padding_h = Screen:scaleBySize(10),
-            padding_v = Screen:scaleBySize(6),
-            show_parent = self,
-            callback = function() self:openQuickSymbolSearchDialog() end,
-        }
-        local cancel_btn = Button:new{
-            text = "取消",
-            text_font_size = 15,
-            bordersize = Size.border.default,
-            radius = Size.radius.window,
-            padding_h = Screen:scaleBySize(14),
-            padding_v = Screen:scaleBySize(6),
-            show_parent = self,
-            callback = function() self:cancelStockEditMode() end,
-        }
-        local apply_btn = Button:new{
-            text = "套用",
-            text_font_size = 15,
-            text_font_bold = true,
-            preselect = true,
-            bordersize = Size.border.default,
-            radius = Size.radius.window,
-            padding_h = Screen:scaleBySize(16),
-            padding_v = Screen:scaleBySize(6),
-            show_parent = self,
-            callback = function() self:applyStockEditMode() end,
-        }
-        local edit_btns = HorizontalGroup:new{
-            align = "center",
-            search_btn,
-            HorizontalSpan:new{ width = gap_b },
-            cancel_btn,
-            HorizontalSpan:new{ width = gap_b },
-            apply_btn,
-        }
-        foot_h = edit_btns:getSize().h
-        footer_row = RightContainer:new{
-            dimen = Geom:new{ w = content_w, h = foot_h },
-            edit_btns,
-        }
+    local awake_on = self:isKeepAwake()
+    local awake_btn = Button:new{
+        text = awake_on and "防休眠：開" or "防休眠：關",
+        text_font_size = 13,
+        text_font_bold = awake_on,
+        bordersize = Size.border.thin,
+        radius = Size.radius.button,
+        padding_h = Screen:scaleBySize(9),
+        padding_v = Screen:scaleBySize(4),
+        show_parent = self,
+        callback = function() self:toggleKeepAwake() end,
+    }
+    local awake_w = awake_btn:getSize().w
+    local foot_h = awake_btn:getSize().h
+
+    local foot_text
+    if not any_open then
+        foot_text = "非盤中／休市 · 顯示最後收盤（暫停更新）"
     else
-        local awake_on = self:isKeepAwake()
-        local awake_btn = Button:new{
-            text = awake_on and "防休眠：開" or "防休眠：關",
-            text_font_size = 13,
-            text_font_bold = awake_on,
-            bordersize = Size.border.thin,
-            radius = Size.radius.button,
-            padding_h = Screen:scaleBySize(9),
-            padding_v = Screen:scaleBySize(4),
-            show_parent = self,
-            callback = function() self:toggleKeepAwake() end,
-        }
-        local awake_w = awake_btn:getSize().w
-        foot_h = awake_btn:getSize().h
-
-        local foot_text
-        if not any_open then
-            foot_text = "非盤中／休市 · 顯示最後收盤（暫停更新）"
-        else
-            local eff_sec = self:getEffectiveInterval()
-            local rate_note = (eff_sec and eff_sec > 0)
-                and string.format("每 %d 秒更新", eff_sec)
-                or "僅手動更新"
-            foot_text = string.format("%s · %s", status_str, rate_note)
-        end
-
-        local foot_l_w = math.max(Screen:scaleBySize(100), content_w - awake_w - Screen:scaleBySize(8))
-        footer_row = HorizontalGroup:new{
-            align = "center",
-            LeftContainer:new{
-                dimen = Geom:new{ w = foot_l_w, h = foot_h },
-                TextWidget:new{
-                    text = foot_text,
-                    face = Font:getFace("cfont", 12),
-                    fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-                    max_width = foot_l_w,
-                },
-            },
-            HorizontalSpan:new{ width = content_w - foot_l_w - awake_w },
-            awake_btn,
-        }
+        local eff_sec = self:getEffectiveInterval()
+        local rate_note = (eff_sec and eff_sec > 0)
+            and string.format("每 %d 秒更新", eff_sec)
+            or "僅手動更新"
+        foot_text = string.format("%s · %s", status_str, rate_note)
     end
+
+    local foot_l_w = math.max(Screen:scaleBySize(100), content_w - awake_w - Screen:scaleBySize(8))
+    local footer_row = HorizontalGroup:new{
+        align = "center",
+        LeftContainer:new{
+            dimen = Geom:new{ w = foot_l_w, h = foot_h },
+            TextWidget:new{
+                text = foot_text,
+                face = Font:getFace("cfont", 12),
+                fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+                max_width = foot_l_w,
+            },
+        },
+        HorizontalSpan:new{ width = content_w - foot_l_w - awake_w },
+        awake_btn,
+    }
     local footer_total_h = Screen:scaleBySize(8) + foot_h
 
     -- 4. Optional Page Tabs + Edit Panel + Table Header (for 自選個股 view)
@@ -3443,12 +3486,11 @@ function StockViewer:onScreenResize()
 end
 
 function StockViewer:onClose()
-    if self:isEditLocked() then
-        UIManager:show(InfoMessage:new{
-            text = "編輯模式中，請先按下方「套用」或「取消」。",
-            timeout = 2,
-        })
-        return true
+    if self.edit_mode then
+        self:commitAndExitStockEditMode(true)
+    end
+    if self.index_edit_mode then
+        self.index_edit_mode = false
     end
     local function doClose()
         self._closed = true

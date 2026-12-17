@@ -165,42 +165,138 @@ function PickerDialog:persistSectors()
     end
 end
 
-function PickerDialog:enterEditMode()
+local function cloneSingleSector(sec)
+    local stocks = {}
+    for _, st in ipairs((sec and sec.stocks) or {}) do
+        stocks[#stocks + 1] = {
+            code = st.code,
+            name = st.name,
+            region = st.region,
+            currency = st.currency,
+            decimals = st.decimals,
+        }
+    end
+    return {
+        id = sec and sec.id or "",
+        label = sec and sec.label or "",
+        full_label = sec and (sec.full_label or sec.label) or "",
+        stocks = stocks,
+    }
+end
+
+local function singleSectorEqual(a, b)
+    if (a and a.id or "") ~= (b and b.id or "")
+        or (a and a.label or "") ~= (b and b.label or "")
+        or (a and a.full_label or "") ~= (b and b.full_label or "")
+    then
+        return false
+    end
+    local sa = (a and a.stocks) or {}
+    local sb = (b and b.stocks) or {}
+    if #sa ~= #sb then
+        return false
+    end
+    for i = 1, #sa do
+        if sa[i].code ~= sb[i].code or sa[i].name ~= sb[i].name or sa[i].region ~= sb[i].region then
+            return false
+        end
+    end
+    return true
+end
+
+local function sectorsEqual(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then
+        return false
+    end
+    for i = 1, #a do
+        if not singleSectorEqual(a[i], b[i]) then
+            return false
+        end
+    end
+    return true
+end
+
+function PickerDialog:toggleEditMode()
     if self.manage_mode then
-        UIManager:show(InfoMessage:new{
-            text = "編輯模式中，請先按下方「套用」或「取消」。",
-            timeout = 2,
-        })
+        self:commitAndExitEditMode(false)
         return
     end
     self._saved_sectors = GlobalCatalog.cloneSectors(self.sectors)
+    self._sector_snapshots = {}
+    for _, sec in ipairs(self.sectors) do
+        self._sector_snapshots[sec.id] = cloneSingleSector(sec)
+    end
     self._draft_dirty = false
     self.manage_mode = true
     self:rebuildPreservingScroll()
 end
 
-function PickerDialog:applyEditMode()
+--- Auto-exit catalog edit mode and stage ALL categories' changes into settings (fig38, no export popup here).
+function PickerDialog:commitAndExitEditMode(silent_no_repaint)
+    if not self.manage_mode then return end
     local had_changes = self._draft_dirty
-    self:persistSectors()
-    if had_changes and self.plugin and self.plugin.markSettingsModified then
-        self.plugin:markSettingsModified()
+    if (not had_changes) and self._saved_sectors then
+        had_changes = not sectorsEqual(self.sectors, self._saved_sectors)
+    end
+    if had_changes then
+        self:persistSectors()
+        if self.plugin and self.plugin.markSettingsModified then
+            self.plugin:markSettingsModified()
+        end
     end
     self._draft_dirty = false
+    self._sector_snapshots = nil
     self.manage_mode = false
-    self:rebuildPreservingScroll()
-    UIManager:show(InfoMessage:new{
-        text = had_changes and "已套用類別變更" or "已結束編輯模式",
-        timeout = 1.5,
-    })
+    if not silent_no_repaint then
+        self:rebuildPreservingScroll()
+    end
 end
 
-function PickerDialog:cancelEditMode()
-    self.sectors = GlobalCatalog.cloneSectors(self._saved_sectors)
-    -- Ensure active_sector still exists after reverting
-    self:getActiveSectorObj()
-    self._draft_dirty = false
-    self.manage_mode = false
-    self:rebuildPreservingScroll()
+--- Undo (復原) ONLY the active category's changes while remaining in edit mode (fig38).
+function PickerDialog:undoActiveCategoryEdits()
+    if not self.manage_mode then return end
+    local active_idx, active_sec = nil, nil
+    for i, sec in ipairs(self.sectors) do
+        if sec.id == self.active_sector then
+            active_idx = i
+            active_sec = sec
+            break
+        end
+    end
+    if not active_sec then return end
+
+    local snap = self._sector_snapshots and self._sector_snapshots[active_sec.id] or nil
+    if snap then
+        if singleSectorEqual(active_sec, snap) then
+            UIManager:show(InfoMessage:new{
+                text = "本類別目前無變動可復原",
+                timeout = 1.5,
+            })
+            return
+        end
+        self.sectors[active_idx] = cloneSingleSector(snap)
+        self._draft_dirty = not sectorsEqual(self.sectors, self._saved_sectors)
+        self:rebuildPreservingScroll()
+        UIManager:show(InfoMessage:new{
+            text = string.format("已復原「%s」的變動", snap.label or ""),
+            timeout = 1.5,
+        })
+    else
+        -- Active category was newly added during this edit session
+        local removed_lbl = active_sec.label or ""
+        if #self.sectors > 1 then
+            table.remove(self.sectors, active_idx)
+            self.active_sector = self.sectors[1].id
+        else
+            active_sec.stocks = {}
+        end
+        self._draft_dirty = not sectorsEqual(self.sectors, self._saved_sectors)
+        self:rebuildPreservingScroll()
+        UIManager:show(InfoMessage:new{
+            text = string.format("已復原「%s」的變動", removed_lbl),
+            timeout = 1.5,
+        })
+    end
 end
 
 function PickerDialog:countChecked()
@@ -931,7 +1027,7 @@ function PickerDialog:buildUI()
             padding_h = Screen:scaleBySize(10),
             padding_v = Screen:scaleBySize(6),
             show_parent = self,
-            callback = function() self:enterEditMode() end,
+            callback = function() self:toggleEditMode() end,
         }
         right_hdr = HorizontalGroup:new{
             align = "center",
@@ -989,7 +1085,7 @@ function PickerDialog:buildUI()
         }
 
         if self.mode == "catalog" and self.manage_mode then
-            local mg_gap = Screen:scaleBySize(6)
+            local mg_gap = Screen:scaleBySize(5)
             local function mgBtn(txt, bold, cb)
                 return Button:new{
                     text = txt,
@@ -997,34 +1093,73 @@ function PickerDialog:buildUI()
                     text_font_bold = bold or false,
                     bordersize = Size.border.default,
                     radius = Size.radius.button,
-                    padding_h = Screen:scaleBySize(9),
+                    padding_h = Screen:scaleBySize(7),
                     padding_v = Screen:scaleBySize(5),
                     show_parent = self,
                     callback = cb,
                 }
             end
-            -- Row 1: Category & stock operations
-            local mg_row1 = HorizontalGroup:new{
-                align = "center",
+            local mg_icon_sz = Screen:scaleBySize(19)
+            local search_icon_btn = IconButton:new{
+                icon_name = "search",
+                icon_size = mg_icon_sz,
+                bordersize = Size.border.default,
+                radius = Size.radius.button,
+                padding_h = Screen:scaleBySize(7),
+                padding_v = Screen:scaleBySize(5),
+                show_parent = self,
+                callback = function() self:openSymbolSearchDialog(true) end,
+            }
+            local undo_icon_btn = IconButton:new{
+                icon_name = "undo",
+                icon_size = mg_icon_sz,
+                bordersize = Size.border.default,
+                radius = Size.radius.button,
+                padding_h = Screen:scaleBySize(7),
+                padding_v = Screen:scaleBySize(5),
+                show_parent = self,
+                callback = function() self:undoActiveCategoryEdits() end,
+            }
+            -- Fig38: [+ 新增類別] [類別改名] [刪除類別] [+ 加入個股] [🔍] [↶] (wraps cleanly if screen is narrow)
+            local mg_btns = {
                 mgBtn("+ 新增類別", true, function() self:openAddCategoryDialog() end),
-                HorizontalSpan:new{ width = mg_gap },
                 mgBtn("類別改名", false, function() self:openRenameCategoryDialog() end),
-                HorizontalSpan:new{ width = mg_gap },
                 mgBtn("刪除類別", false, function() self:deleteActiveCategory() end),
-                HorizontalSpan:new{ width = mg_gap },
                 mgBtn("+ 加入個股", true, function() self:openSymbolSearchDialog(true) end),
+                search_icon_btn,
+                undo_icon_btn,
             }
-            -- Row 2 (Fig22): 匯出設定 & 匯入還原 (active only in edit mode, backs up both categories & 8 pages)
-            local mg_row2 = HorizontalGroup:new{
-                align = "center",
-                mgBtn("匯出設定", false, function() self:openExportFromEditMode() end),
-                HorizontalSpan:new{ width = mg_gap },
-                mgBtn("匯入還原", false, function() self:openImportFromEditMode() end),
-            }
+            local mg_vg = VerticalGroup:new{ align = "left" }
+            local cur_row = { align = "center" }
+            local cur_w = 0
+            local r_cnt = 0
+            for _, b in ipairs(mg_btns) do
+                local bw = b:getSize().w
+                if cur_w > 0 and (cur_w + mg_gap + bw) > content_w then
+                    if r_cnt > 0 then
+                        mg_vg[#mg_vg + 1] = VerticalSpan:new{ width = Screen:scaleBySize(5) }
+                    end
+                    mg_vg[#mg_vg + 1] = HorizontalGroup:new(cur_row)
+                    r_cnt = r_cnt + 1
+                    cur_row = { align = "center", b }
+                    cur_w = bw
+                else
+                    if cur_w > 0 then
+                        cur_row[#cur_row + 1] = HorizontalSpan:new{ width = mg_gap }
+                        cur_w = cur_w + mg_gap
+                    end
+                    cur_row[#cur_row + 1] = b
+                    cur_w = cur_w + bw
+                end
+            end
+            if #cur_row > 0 then
+                if r_cnt > 0 then
+                    mg_vg[#mg_vg + 1] = VerticalSpan:new{ width = Screen:scaleBySize(5) }
+                end
+                mg_vg[#mg_vg + 1] = HorizontalGroup:new(cur_row)
+            end
             fg_items[#fg_items + 1] = VerticalSpan:new{ width = Screen:scaleBySize(6) }
-            fg_items[#fg_items + 1] = mg_row1
-            fg_items[#fg_items + 1] = VerticalSpan:new{ width = Screen:scaleBySize(5) }
-            fg_items[#fg_items + 1] = mg_row2
+            fg_items[#fg_items + 1] = mg_vg
         end
 
         filter_group = VerticalGroup:new(fg_items)
@@ -1085,10 +1220,11 @@ function PickerDialog:buildUI()
         end
     end
 
-    -- Footer action bar
+    -- Footer action bar (fig38: removed completely in catalog edit mode)
     local footer_btns = { align = "center" }
     local status_str = ""
     local gap_b = Screen:scaleBySize(8)
+    local has_footer = true
 
     if self.mode == "indices" then
         status_str = string.format("已選 %d 個大盤", self:countChecked())
@@ -1105,46 +1241,12 @@ function PickerDialog:buildUI()
             callback = function() self:confirmSelection() end,
         }
     elseif self.mode == "catalog" then
-        -- Fig21 / Fig22: NO "已勾選 xx 檔" on left
         status_str = ""
         if self.manage_mode then
-            -- Fig22 edit mode: [代號搜尋] [取消] [套用]
-            footer_btns[#footer_btns + 1] = Button:new{
-                text = "代號搜尋",
-                text_font_size = 15,
-                bordersize = Size.border.default,
-                radius = Size.radius.window,
-                padding_h = Screen:scaleBySize(10),
-                padding_v = Screen:scaleBySize(7),
-                show_parent = self,
-                callback = function() self:openSymbolSearchDialog(true) end,
-            }
-            footer_btns[#footer_btns + 1] = HorizontalSpan:new{ width = gap_b }
-            footer_btns[#footer_btns + 1] = Button:new{
-                text = "取消",
-                text_font_size = 15,
-                bordersize = Size.border.default,
-                radius = Size.radius.window,
-                padding_h = Screen:scaleBySize(14),
-                padding_v = Screen:scaleBySize(7),
-                show_parent = self,
-                callback = function() self:cancelEditMode() end,
-            }
-            footer_btns[#footer_btns + 1] = HorizontalSpan:new{ width = gap_b }
-            footer_btns[#footer_btns + 1] = Button:new{
-                text = "套用",
-                text_font_size = 16,
-                text_font_bold = true,
-                preselect = true,
-                bordersize = Size.border.default,
-                radius = Size.radius.window,
-                padding_h = Screen:scaleBySize(16),
-                padding_v = Screen:scaleBySize(7),
-                show_parent = self,
-                callback = function() self:applyEditMode() end,
-            }
+            -- Fig38: No bottom footer in edit mode (search & undo icons are in top edit bar)
+            has_footer = false
         else
-            -- Fig21 view mode: NO "套用" / "取消", ONLY "代號搜尋" aligned at far right!
+            -- View mode: ONLY "代號搜尋" aligned at far right
             footer_btns[#footer_btns + 1] = Button:new{
                 text = "代號搜尋",
                 text_font_size = 15,
@@ -1157,7 +1259,7 @@ function PickerDialog:buildUI()
             }
         end
     else
-        -- mode == "peers" (selecting peers for active watchlist page from Fig23 "+ 國際同業")
+        -- mode == "peers" (selecting peers for active watchlist page from "+ 國際同業")
         status_str = string.format("已勾選 %d 檔", self:countChecked())
         footer_btns[#footer_btns + 1] = Button:new{
             text = "代號搜尋",
@@ -1195,38 +1297,42 @@ function PickerDialog:buildUI()
         }
     end
 
-    local btns_group = HorizontalGroup:new(footer_btns)
-    local btns_size = btns_group:getSize()
-    local footer_row
-    if status_str ~= "" then
-        local foot_l_w = math.max(Screen:scaleBySize(70), content_w - btns_size.w - Screen:scaleBySize(8))
-        footer_row = HorizontalGroup:new{
-            align = "center",
-            LeftContainer:new{
-                dimen = Geom:new{ w = foot_l_w, h = btns_size.h },
-                TextWidget:new{
-                    text = status_str,
-                    face = Font:getFace("cfont", 15),
-                    bold = true,
-                    fgcolor = Blitbuffer.COLOR_BLACK,
-                    max_width = foot_l_w,
+    local footer_row = nil
+    local footer_total_h = 0
+    if has_footer then
+        local btns_group = HorizontalGroup:new(footer_btns)
+        local btns_size = btns_group:getSize()
+        if status_str ~= "" then
+            local foot_l_w = math.max(Screen:scaleBySize(70), content_w - btns_size.w - Screen:scaleBySize(8))
+            footer_row = HorizontalGroup:new{
+                align = "center",
+                LeftContainer:new{
+                    dimen = Geom:new{ w = foot_l_w, h = btns_size.h },
+                    TextWidget:new{
+                        text = status_str,
+                        face = Font:getFace("cfont", 15),
+                        bold = true,
+                        fgcolor = Blitbuffer.COLOR_BLACK,
+                        max_width = foot_l_w,
+                    },
                 },
-            },
-            HorizontalSpan:new{ width = math.max(0, content_w - foot_l_w - btns_size.w) },
-            btns_group,
-        }
-    else
-        footer_row = RightContainer:new{
-            dimen = Geom:new{ w = content_w, h = btns_size.h },
-            btns_group,
-        }
+                HorizontalSpan:new{ width = math.max(0, content_w - foot_l_w - btns_size.w) },
+                btns_group,
+            }
+        else
+            footer_row = RightContainer:new{
+                dimen = Geom:new{ w = content_w, h = btns_size.h },
+                btns_group,
+            }
+        end
+        footer_total_h = Screen:scaleBySize(10) + btns_size.h
     end
 
     local fixed_h = pad_v * 2
         + header_h + Screen:scaleBySize(10)
         + filter_h
-        + Size.line.medium + Screen:scaleBySize(10)
-        + btns_size.h
+        + Size.line.medium
+        + footer_total_h
 
     local scroll_h = math.max(Screen:scaleBySize(160), screen_h - fixed_h)
     self.scroll_container = ScrollableContainer:new{
@@ -1250,8 +1356,10 @@ function PickerDialog:buildUI()
         dimen = Geom:new{ w = content_w, h = Size.line.medium },
     }
     col[#col + 1] = self.scroll_container
-    col[#col + 1] = VerticalSpan:new{ width = Screen:scaleBySize(10) }
-    col[#col + 1] = footer_row
+    if footer_row then
+        col[#col + 1] = VerticalSpan:new{ width = Screen:scaleBySize(10) }
+        col[#col + 1] = footer_row
+    end
 
     self[1] = FrameContainer:new{
         width = screen_w,
@@ -1281,20 +1389,9 @@ function PickerDialog:onScreenResize()
 end
 
 function PickerDialog:onClose()
-    -- Fig22: Block return icon & Back key while in edit mode until 取消 or 套用 is pressed
+    -- Fig38: Auto-exit edit mode and stage all categories' changes before returning (no export popup here!)
     if self.mode == "catalog" and self.manage_mode then
-        UIManager:show(InfoMessage:new{
-            text = "編輯模式中，請先按下方「套用」或「取消」。",
-            timeout = 2,
-        })
-        return true
-    end
-    -- Fig22: If settings were modified without exporting, prompt confirmation before leaving
-    if self.mode == "catalog" and self.plugin and self.plugin.confirmLeaveIfUnexported then
-        self.plugin:confirmLeaveIfUnexported(function()
-            UIManager:close(self)
-        end)
-        return true
+        self:commitAndExitEditMode(true)
     end
     UIManager:close(self)
     return true

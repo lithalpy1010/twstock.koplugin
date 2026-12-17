@@ -439,13 +439,22 @@ function TwStock:confirmLeaveIfUnexported(on_proceed_leave)
                         text = "立即匯出設定",
                         callback = function()
                             UIManager:close(dlg)
-                            UIManager:nextTick(function()
-                                self:openExportDialog(function(ok)
-                                    if ok and on_proceed_leave then
-                                        on_proceed_leave()
-                                    end
-                                end)
-                            end)
+                            local target_path = self:getBackupPath()
+                            local ok, res = self:exportSettingsToFile(target_path)
+                            if ok then
+                                if on_proceed_leave then
+                                    on_proceed_leave()
+                                end
+                                UIManager:show(InfoMessage:new{
+                                    text = "已匯出設定至：" .. tostring(res or target_path),
+                                    timeout = 1.8,
+                                })
+                            else
+                                UIManager:show(InfoMessage:new{
+                                    text = "匯出設定失敗：" .. tostring(res or "請確認路徑權限"),
+                                    timeout = 3,
+                                })
+                            end
                         end,
                     },
                 },
