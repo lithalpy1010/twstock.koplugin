@@ -86,13 +86,16 @@ function StockRow:init()
         self.content,
     }
     self[1] = self.frame
-    self.dimen = self.frame:getSize()
+    local fsz = self.frame:getSize()
+    self.dimen = Geom:new{ x = 0, y = 0, w = fsz.w, h = fsz.h }
     if self.on_tap then
         self.ges_events = {
             TapStockRow = {
                 GestureRange:new{
                     ges = "tap",
-                    range = self.dimen,
+                    range = function()
+                        return self.dimen
+                    end,
                 },
             },
         }
@@ -455,9 +458,15 @@ function StockViewer:init()
     self._spark_fetched_at = {}
     self._last_view_fp = nil
 
-    -- Long-press drag-and-drop gestures using static fullscreen Geom range
+    -- Long-press drag-and-drop gestures + edit-mode card tap fallback using static fullscreen Geom range
     -- (compatible with all Kindle & Android KOReader GestureRange implementations)
     self.ges_events = {
+        IndexEditTapFallback = {
+            GestureRange:new{ ges = "tap", range = self.dimen },
+        },
+        IndexEditDoubleTapFallback = {
+            GestureRange:new{ ges = "double_tap", range = self.dimen },
+        },
         HoldDragStart = {
             GestureRange:new{ ges = "hold", range = self.dimen },
         },
@@ -755,8 +764,15 @@ function StockViewer:toggleIndexEditMode()
     self._idx_drag_last_pos = nil
     self._idx_picked_code = nil
     self._last_view_fp = nil
-    -- Full E-Ink waveform refresh when leaving index edit mode to eliminate Scribe ghosting (fig34)
-    self:rebuildAndRepaint(self.index_edit_mode and "ui" or "full")
+    -- Defer rebuild out of IconButton's tap dispatch and immediately flush paintTo so
+    -- all new StockRow/RowMeasureWrapper bounds are populated before the first card tap
+    -- on high-refresh Android (Pixel 7 Pro) and Kindle Scribe alike.
+    UIManager:nextTick(function()
+        if self._closed then return end
+        -- Full E-Ink waveform refresh when leaving index edit mode to eliminate Scribe ghosting (fig34)
+        self:rebuildAndRepaint(self.index_edit_mode and "ui" or "full")
+        UIManager:forceRePaint()
+    end)
 end
 
 function StockViewer:switchViewMode(mode)
@@ -2075,19 +2091,48 @@ end
 --- Tap an index card in index edit mode to pick it, then tap any target card to move it there.
 function StockViewer:togglePickIndexCard(code)
     if not self.index_edit_mode or not code then return end
+    local is_color = (Screen.isColorScreen and Screen:isColorScreen()) and true or false
     if self._idx_picked_code == nil then
         self._idx_picked_code = code
-        self:rebuildAndRepaint("fast")
-        UIManager:forceRePaint()
+        UIManager:nextTick(function()
+            if self._closed then return end
+            self:rebuildAndRepaint(is_color and "ui" or "fast")
+            UIManager:forceRePaint()
+        end)
     elseif self._idx_picked_code == code then
         self._idx_picked_code = nil
-        self:rebuildAndRepaint("ui")
+        UIManager:nextTick(function()
+            if self._closed then return end
+            self:rebuildAndRepaint("ui")
+            UIManager:forceRePaint()
+        end)
     else
         local src = self._idx_picked_code
         self._idx_picked_code = nil
         self:reorderIndexCardTo(src, code)
     end
 end
+
+--- Fallback tap handler in index edit mode: runs only when no child widget consumed the tap.
+--- Uses painted card bounds (with geometry fallback) so Android/Kindle single-tap selection never drops.
+function StockViewer:onIndexEditTapFallback(_, ges)
+    if self.view_mode ~= "indices" or not self.index_edit_mode then
+        return false
+    end
+    if not ges or not ges.pos then
+        return false
+    end
+    if self._scroll_top_y and ges.pos.y < self._scroll_top_y then
+        return false
+    end
+    local card = self:findRenderedIndexCardAt(ges.pos.x, ges.pos.y, false)
+    if card and card.code then
+        self:togglePickIndexCard(card.code)
+        return true
+    end
+    return false
+end
+StockViewer.onIndexEditDoubleTapFallback = StockViewer.onIndexEditTapFallback
 
 --- Move market index `from_code` directly to the grid slot occupied by `to_code` and persist.
 function StockViewer:reorderIndexCardTo(from_code, to_code)
@@ -2113,8 +2158,13 @@ function StockViewer:reorderIndexCardTo(from_code, to_code)
         self.plugin:markSettingsModified()
     end
     self._last_view_fp = nil
-    -- Full E-Ink waveform refresh eliminates ghosting from old sparklines/numbers on Kindle Scribe (fig34)
-    self:rebuildAndRepaint("full")
+    -- Defer rebuild out of tap/hold event dispatch and flush immediately;
+    -- full E-Ink waveform refresh eliminates ghosting from old sparklines/numbers on Kindle Scribe (fig34)
+    UIManager:nextTick(function()
+        if self._closed then return end
+        self:rebuildAndRepaint("full")
+        UIManager:forceRePaint()
+    end)
     return true
 end
 
@@ -2133,7 +2183,8 @@ function StockViewer:onHoldDragStart(_, ges)
         self._idx_drag_start_pos = { x = ges.pos.x, y = ges.pos.y }
         self._idx_drag_last_pos = { x = ges.pos.x, y = ges.pos.y }
         self._idx_picked_code = nil
-        self:rebuildAndRepaint("fast")
+        local is_color = (Screen.isColorScreen and Screen:isColorScreen()) and true or false
+        self:rebuildAndRepaint(is_color and "ui" or "fast")
         UIManager:forceRePaint()
         return true
     end
@@ -2206,8 +2257,12 @@ function StockViewer:onHoldDragEnd(_, ges)
         else
             -- Released on the same card: enter cross-screen 2-tap pick-and-drop mode (Kindle friendly!)
             self._idx_picked_code = from_code
-            self:rebuildAndRepaint("fast")
-            UIManager:forceRePaint()
+            local is_color = (Screen.isColorScreen and Screen:isColorScreen()) and true or false
+            UIManager:nextTick(function()
+                if self._closed then return end
+                self:rebuildAndRepaint(is_color and "ui" or "fast")
+                UIManager:forceRePaint()
+            end)
         end
         return true
     end
@@ -2640,21 +2695,50 @@ function StockViewer:buildEditPanel(content_w)
     }
 end
 
+function StockViewer:getStockDisplayConfig()
+    if self.plugin and self.plugin.getStockDisplayConfig then
+        return self.plugin:getStockDisplayConfig()
+    end
+    return {
+        font_name = 17,
+        font_code = 12,
+        font_price = 16,
+        font_change = 14,
+        font_pct = 14,
+        font_vol = 13,
+        w_name = 38,
+        w_price = 17,
+        w_change = 15,
+        w_pct = 14,
+        w_vol = 16,
+        row_height = 48,
+    }
+end
+
 function StockViewer:getColumnWidths(table_w)
+    local cfg = self:getStockDisplayConfig()
+    local wn = math.max(5, tonumber(cfg.w_name) or 38)
+    local wp = math.max(5, tonumber(cfg.w_price) or 17)
+    local wc = math.max(5, tonumber(cfg.w_change) or 15)
+    local wpct = math.max(5, tonumber(cfg.w_pct) or 14)
+    local wv = math.max(5, tonumber(cfg.w_vol) or 16)
+
     if self.edit_mode then
-        -- Reserve space for ≡ drag handle + ✕ delete button
-        local act_w = math.max(Screen:scaleBySize(68), math.floor(table_w * 0.13))
+        -- Reserve space for ≡ drag handle + 2x gap + ✕ delete button
+        local act_w = math.max(Screen:scaleBySize(82), math.floor(table_w * 0.16))
         local rem = table_w - act_w
-        local w_name = math.floor(rem * 0.46)
-        local w_price = math.floor(rem * 0.20)
-        local w_chg = math.floor(rem * 0.15)
+        local tot4 = wn + wp + wc + wpct
+        local w_name = math.floor(rem * wn / tot4)
+        local w_price = math.floor(rem * wp / tot4)
+        local w_chg = math.floor(rem * wc / tot4)
         local w_pct = rem - w_name - w_price - w_chg
         return { name = w_name, price = w_price, chg = w_chg, pct = w_pct, vol = 0, act = act_w }
     else
-        local w_name = math.floor(table_w * 0.42)
-        local w_price = math.floor(table_w * 0.16)
-        local w_chg = math.floor(table_w * 0.13)
-        local w_pct = math.floor(table_w * 0.15)
+        local tot5 = wn + wp + wc + wpct + wv
+        local w_name = math.floor(table_w * wn / tot5)
+        local w_price = math.floor(table_w * wp / tot5)
+        local w_chg = math.floor(table_w * wc / tot5)
+        local w_pct = math.floor(table_w * wpct / tot5)
         local w_vol = table_w - w_name - w_price - w_chg - w_pct
         return { name = w_name, price = w_price, chg = w_chg, pct = w_pct, vol = w_vol, act = 0 }
     end
@@ -2664,7 +2748,6 @@ function StockViewer:buildTableHeader(table_w, cols)
     local hdr_h = Screen:scaleBySize(36)
     local hdr_size = 14
     local hdr_color = Blitbuffer.COLOR_DARK_GRAY
-    local chg_pad_l = Screen:scaleBySize(5)
 
     local row_items = {
         align = "center",
@@ -2676,13 +2759,10 @@ function StockViewer:buildTableHeader(table_w, cols)
             dimen = Geom:new{ w = cols.price, h = hdr_h },
             TextWidget:new{ text = "成交價", face = Font:getFace("cfont", hdr_size), bold = true, fgcolor = hdr_color, max_width = cols.price },
         },
-        LeftContainer:new{
+        -- Fig1: Center-align "漲跌" header in both view mode and edit mode
+        CenterContainer:new{
             dimen = Geom:new{ w = cols.chg, h = hdr_h },
-            HorizontalGroup:new{
-                align = "center",
-                HorizontalSpan:new{ width = chg_pad_l },
-                TextWidget:new{ text = "漲跌", face = Font:getFace("cfont", hdr_size), bold = true, fgcolor = hdr_color, max_width = math.max(10, cols.chg - chg_pad_l) },
-            },
+            TextWidget:new{ text = "漲跌", face = Font:getFace("cfont", hdr_size), bold = true, fgcolor = hdr_color, max_width = math.max(10, cols.chg - Screen:scaleBySize(4)) },
         },
         RightContainer:new{
             dimen = Geom:new{ w = cols.pct, h = hdr_h },
@@ -2713,7 +2793,15 @@ function StockViewer:buildTableHeader(table_w, cols)
 end
 
 function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert, indent_foreign)
-    local row_h = Screen:scaleBySize(56)
+    local cfg = self:getStockDisplayConfig()
+    local row_h = Screen:scaleBySize(tonumber(cfg.row_height) or 48)
+    local f_name = tonumber(cfg.font_name) or 17
+    local f_code = tonumber(cfg.font_code) or 12
+    local f_price = tonumber(cfg.font_price) or 16
+    local f_chg = tonumber(cfg.font_change) or 14
+    local f_pct = tonumber(cfg.font_pct) or 14
+    local f_vol = tonumber(cfg.font_vol) or 13
+
     local is_gl = (entry.ex == "global" or entry.is_global == true)
     local cat = is_gl and GlobalCatalog.getStockInfo(entry.code) or nil
 
@@ -2729,7 +2817,8 @@ function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert,
     local is_picked = self.edit_mode and (self._picked_code == entry.code)
     local is_moving = is_dragging or is_picked
 
-    local name_str, sub_str
+    local name_str
+    local code_str = entry.code or ""
     local indent_px = 0
     if is_gl then
         if indent_foreign then
@@ -2739,15 +2828,8 @@ function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert,
         else
             name_str = string.format("%s[%s] %s", bell_prefix, r_short, raw_name)
         end
-        sub_str = entry.code or ""
     else
         name_str = bell_prefix .. raw_name
-        sub_str = entry.code or ""
-        if is_dragging then
-            sub_str = sub_str .. " [拖曳中]"
-        elseif is_picked then
-            sub_str = sub_str .. " [點目標列放置]"
-        end
     end
 
     local price_str = quote and (is_gl and TwseApi.formatQuotePrice(quote, quote.price) or TwseApi.formatPrice(quote.price, false)) or "--"
@@ -2765,72 +2847,56 @@ function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert,
     local trend_color = is_moving and Blitbuffer.COLOR_WHITE or getTrendColor(quote and quote.change)
     local name_avail_w = math.max(Screen:scaleBySize(40), cols.name - indent_px - Screen:scaleBySize(4))
 
-    local name_inner
-    if is_gl then
-        -- Fig35: International peer shows ONLY ticker code (no currency) right after the stock name
-        local show_code_after = (sub_str ~= "" and raw_name ~= sub_str)
-        local line1
-        if show_code_after then
-            local code_gap = Screen:scaleBySize(5)
-            local code_tw = TextWidget:new{
-                text = sub_str,
-                face = Font:getFace("cfont", 12),
-                fgcolor = sub_fg,
-            }
-            local code_w = code_tw:getSize().w
-            local name_max_w = math.max(Screen:scaleBySize(40), name_avail_w - code_w - code_gap)
-            line1 = HorizontalGroup:new{
-                align = "bottom",
-                TextWidget:new{
-                    text = name_str,
-                    face = Font:getFace("cfont", indent_foreign and 16 or 17),
-                    bold = is_moving or (not indent_foreign),
-                    fgcolor = primary_fg,
-                    max_width = name_max_w,
-                },
-                HorizontalSpan:new{ width = code_gap },
-                code_tw,
-            }
-        else
-            line1 = TextWidget:new{
+    -- Fig1: Unified single-line display for BOTH TW stocks & international peers: Name + ticker code on right!
+    local name_font_sz = (is_gl and indent_foreign) and math.max(10, f_name - 1) or f_name
+    local name_bold = is_moving or (not (is_gl and indent_foreign))
+    local show_code_after = (code_str ~= "" and raw_name ~= code_str)
+    local line1
+    if show_code_after then
+        local code_gap = Screen:scaleBySize(5)
+        local code_tw = TextWidget:new{
+            text = code_str,
+            face = Font:getFace("cfont", f_code),
+            fgcolor = sub_fg,
+        }
+        local code_w = code_tw:getSize().w
+        local name_max_w = math.max(Screen:scaleBySize(36), name_avail_w - code_w - code_gap)
+        line1 = HorizontalGroup:new{
+            align = "bottom",
+            TextWidget:new{
                 text = name_str,
-                face = Font:getFace("cfont", indent_foreign and 16 or 17),
-                bold = is_moving or (not indent_foreign),
+                face = Font:getFace("cfont", name_font_sz),
+                bold = name_bold,
                 fgcolor = primary_fg,
-                max_width = name_avail_w,
-            }
-        end
-        if is_dragging or is_picked then
-            name_inner = VerticalGroup:new{
-                align = "left",
-                line1,
-                TextWidget:new{
-                    text = is_dragging and "[拖曳中]" or "[點目標列放置]",
-                    face = Font:getFace("cfont", 11),
-                    fgcolor = sub_fg,
-                    max_width = name_avail_w,
-                },
-            }
-        else
-            name_inner = line1
-        end
+                max_width = name_max_w,
+            },
+            HorizontalSpan:new{ width = code_gap },
+            code_tw,
+        }
     else
+        line1 = TextWidget:new{
+            text = name_str,
+            face = Font:getFace("cfont", name_font_sz),
+            bold = name_bold,
+            fgcolor = primary_fg,
+            max_width = name_avail_w,
+        }
+    end
+
+    local name_inner
+    if is_dragging or is_picked then
         name_inner = VerticalGroup:new{
             align = "left",
+            line1,
             TextWidget:new{
-                text = name_str,
-                face = Font:getFace("cfont", 17),
-                bold = true,
-                fgcolor = primary_fg,
-                max_width = name_avail_w,
-            },
-            TextWidget:new{
-                text = sub_str,
-                face = Font:getFace("cfont", 12),
+                text = is_dragging and "[拖曳中]" or "[點目標列放置]",
+                face = Font:getFace("cfont", 11),
                 fgcolor = sub_fg,
                 max_width = name_avail_w,
             },
         }
+    else
+        name_inner = line1
     end
 
     local name_cell_content = name_inner
@@ -2852,30 +2918,27 @@ function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert,
             dimen = Geom:new{ w = cols.price, h = row_h },
             TextWidget:new{
                 text = price_str,
-                face = Font:getFace("cfont", 16),
+                face = Font:getFace("cfont", f_price),
                 bold = true,
                 fgcolor = primary_fg,
                 max_width = cols.price - Screen:scaleBySize(4),
             },
         },
-        LeftContainer:new{
+        -- Fig1: Center-align "漲跌" symbol & value in both view mode and edit mode
+        CenterContainer:new{
             dimen = Geom:new{ w = cols.chg, h = row_h },
-            HorizontalGroup:new{
-                align = "center",
-                HorizontalSpan:new{ width = Screen:scaleBySize(5) },
-                TextWidget:new{
-                    text = chg_str,
-                    face = Font:getFace("cfont", 14),
-                    fgcolor = trend_color,
-                    max_width = math.max(10, cols.chg - Screen:scaleBySize(6)),
-                },
+            TextWidget:new{
+                text = chg_str,
+                face = Font:getFace("cfont", f_chg),
+                fgcolor = trend_color,
+                max_width = math.max(10, cols.chg - Screen:scaleBySize(4)),
             },
         },
         RightContainer:new{
             dimen = Geom:new{ w = cols.pct, h = row_h },
             TextWidget:new{
                 text = pct_str,
-                face = Font:getFace("cfont", 14),
+                face = Font:getFace("cfont", f_pct),
                 bold = true,
                 fgcolor = trend_color,
                 max_width = cols.pct - Screen:scaleBySize(4),
@@ -2888,7 +2951,7 @@ function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert,
             dimen = Geom:new{ w = cols.vol, h = row_h },
             TextWidget:new{
                 text = vol_str,
-                face = Font:getFace("cfont", 13),
+                face = Font:getFace("cfont", f_vol),
                 fgcolor = sub_fg,
                 max_width = cols.vol - Screen:scaleBySize(4),
             },
@@ -2927,7 +2990,7 @@ function StockViewer:buildStockRowWidget(entry, quote, table_w, cols, has_alert,
         local act_group = HorizontalGroup:new{
             align = "center",
             grip_widget,
-            HorizontalSpan:new{ width = Screen:scaleBySize(6) },
+            HorizontalSpan:new{ width = Screen:scaleBySize(12) },
             del_btn,
         }
         local tappable_left = StockRow:new{
@@ -3031,8 +3094,9 @@ function StockViewer:buildUI()
     local alerts = self:getAlerts()
     local any_open = self:hasAnyOpenMarketOnView()
 
-    local sb_reserve = Screen:scaleBySize(8)
-    local inner_scroll_w = content_w - sb_reserve
+    local sb_w = (ScrollableContainer.getScrollbarWidth and ScrollableContainer:getScrollbarWidth())
+        or Screen:scaleBySize(18)
+    local inner_scroll_w = content_w - sb_w - Screen:scaleBySize(4)
 
     -- 1. Top Navigation Row: [大盤總覽] [自選個股]                         [✕]
     local is_idx_view = (self.view_mode == "indices")
@@ -3220,49 +3284,8 @@ function StockViewer:buildUI()
         }
     end
 
-    -- 3. Footer Bar (built early so we know exact scroll_h for full-height empty-page gray fill)
-    local awake_on = self:isKeepAwake()
-    local awake_btn = Button:new{
-        text = awake_on and "防休眠：開" or "防休眠：關",
-        text_font_size = 13,
-        text_font_bold = awake_on,
-        bordersize = Size.border.thin,
-        radius = Size.radius.button,
-        padding_h = Screen:scaleBySize(9),
-        padding_v = Screen:scaleBySize(4),
-        show_parent = self,
-        callback = function() self:toggleKeepAwake() end,
-    }
-    local awake_w = awake_btn:getSize().w
-    local foot_h = awake_btn:getSize().h
-
-    local foot_text
-    if not any_open then
-        foot_text = "非盤中／休市 · 顯示最後收盤（暫停更新）"
-    else
-        local eff_sec = self:getEffectiveInterval()
-        local rate_note = (eff_sec and eff_sec > 0)
-            and string.format("每 %d 秒更新", eff_sec)
-            or "僅手動更新"
-        foot_text = string.format("%s · %s", status_str, rate_note)
-    end
-
-    local foot_l_w = math.max(Screen:scaleBySize(100), content_w - awake_w - Screen:scaleBySize(8))
-    local footer_row = HorizontalGroup:new{
-        align = "center",
-        LeftContainer:new{
-            dimen = Geom:new{ w = foot_l_w, h = foot_h },
-            TextWidget:new{
-                text = foot_text,
-                face = Font:getFace("cfont", 12),
-                fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-                max_width = foot_l_w,
-            },
-        },
-        HorizontalSpan:new{ width = content_w - foot_l_w - awake_w },
-        awake_btn,
-    }
-    local footer_total_h = Screen:scaleBySize(8) + foot_h
+    -- 3. Bottom status/keep-awake footer removed across all screens (fig1, fig3) to maximize content area
+    local footer_total_h = 0
 
     -- 4. Optional Page Tabs + Edit Panel + Table Header (for 自選個股 view)
     local top_blocks = {
@@ -3450,8 +3473,6 @@ function StockViewer:buildUI()
     self.cropping_widget = self.scroll_container
 
     top_blocks[#top_blocks + 1] = self.scroll_container
-    top_blocks[#top_blocks + 1] = VerticalSpan:new{ width = Screen:scaleBySize(8) }
-    top_blocks[#top_blocks + 1] = footer_row
 
     self[1] = FrameContainer:new{
         width = screen_w,

@@ -1,20 +1,14 @@
 --[[--
-Interactive Multi-Select & Catalog Manager Modals for KOReader E-Ink (v2.4.0):
+Interactive Multi-Select & Catalog Manager Modals for KOReader E-Ink (v2.13.0):
 1. IndexPicker (`mode = "indices"`): Select market indices across TW, US, JP, KR, CN/HK.
-2. CatalogBrowser (`mode = "catalog"`, Fig21 & Fig22):
+2. CatalogBrowser (`mode = "catalog"`):
    - Opened from 「自選個股」 -> 「國際同業」 toolbar button.
-   - Title: "國際同業".
-   - View mode (Fig21): Read-only category list (no checkboxes, no bottom selected-peers block,
-     no "已勾選" counter, no "套用" button; "代號搜尋" aligned at far right).
-   - Edit mode (Fig22, via top-right pencil icon):
-     * 2-row edit toolbar: [+ 新增類別 / 類別改名 / 刪除類別 / + 加入個股] + [匯出設定 / 匯入還原]
-     * Per-stock pencil icon (rename) + ✕ (remove); no bottom selected-peers block
-     * Footer: [代號搜尋] [取消] [套用]; Return button blocked until 取消 or 套用
-     * After 取消 or 套用, stays on Fig21 view mode; Return icon returns to 自選個股
-       (prompting confirmation if settings were modified without exporting)
+   - Header right: [🔍 Search (Chinese name or ticker)] [✎ Edit] [↩ Return] in BOTH view & edit modes.
+   - Edit mode toolbar: [+ 新增類別] [類別改名] [刪除類別] [+ 加入個股] [↶ Per-category Undo];
+     exiting edit mode or pressing Return auto-stages all category changes (no bottom footer).
 3. PeerPicker (`mode = "peers"`, opened from 「自選個股」 edit panel 「+ 國際同業」):
    - Select international peer stocks to add/remove on the active watchlist page.
-   - Enforces active region validation (Fig24) and "輸入個股代號不存在" error (Fig19).
+   - Header right: [🔍 Search] [↩ Return]; Footer: count + [套用].
 --]]
 
 local Blitbuffer = require("ffi/blitbuffer")
@@ -464,37 +458,199 @@ function PickerDialog:removeStockFromActiveCategory(code)
     self:rebuildPreservingScroll()
 end
 
-function PickerDialog:openExportFromEditMode()
-    if not self.manage_mode then return end
-    if self._draft_dirty then
-        self:persistSectors()
-        self._draft_dirty = false
+--- Search all categories locally by Chinese name substring or ticker code (case-insensitive).
+function PickerDialog:findLocalMatches(query)
+    local q_raw = tostring(query or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if q_raw == "" then return {} end
+    local q_up = q_raw:upper()
+    local exact, partial = {}, {}
+    for _, sec in ipairs(self.sectors or {}) do
+        for _, st in ipairs(sec.stocks or {}) do
+            local code_up = tostring(st.code or ""):upper()
+            local name_str = tostring(st.name or "")
+            local name_up = name_str:upper()
+            if code_up == q_up or name_str == q_raw then
+                exact[#exact + 1] = { sec = sec, st = st }
+            elseif code_up:find(q_up, 1, true) or name_str:find(q_raw, 1, true) or name_up:find(q_up, 1, true) then
+                partial[#partial + 1] = { sec = sec, st = st }
+            end
+        end
     end
-    if self.plugin and self.plugin.openExportDialog then
-        UIManager:nextTick(function()
-            self.plugin:openExportDialog()
-        end)
+    for _, m in ipairs(partial) do
+        exact[#exact + 1] = m
     end
+    return exact
 end
 
-function PickerDialog:openImportFromEditMode()
-    if not self.manage_mode then return end
-    if self.plugin and self.plugin.openImportDialog then
-        UIManager:nextTick(function()
-            self.plugin:openImportDialog(function(ok)
-                if ok then
-                    self.sectors = GlobalCatalog.cloneSectors(self.plugin:getCustomCatalogSectors())
-                    self._saved_sectors = GlobalCatalog.cloneSectors(self.sectors)
-                    self._draft_dirty = false
-                    self:getActiveSectorObj()
-                    self:rebuildPreservingScroll()
-                    if self.on_import_restored then
-                        self.on_import_restored()
-                    end
-                end
-            end)
-        end)
-    end
+--- Unified magnifying-glass search supporting BOTH Chinese stock names & ticker codes
+-- in view mode, edit mode (fig2 / fig2-1), and peer-selection mode.
+function PickerDialog:openCatalogSearchDialog()
+    local is_edit = (self.mode == "catalog" and self.manage_mode == true)
+    local is_peers = (self.mode == "peers")
+    local sec_cur = self:getActiveSectorObj()
+
+    local dialog
+    dialog = InputDialog:new{
+        title = "搜尋個股",
+        description = "輸入個股中文名稱或代號（如 輝達、豐田、三星、NVDA、7203.T、005930.KS）：",
+        input = "",
+        input_hint = "中文名稱或代號",
+        buttons = {
+            {
+                { text = "關閉", id = "close", callback = function() UIManager:close(dialog) end },
+                {
+                    text = "搜尋",
+                    is_enter_default = true,
+                    callback = function()
+                        local raw = (dialog:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        if raw == "" then return end
+                        UIManager:close(dialog)
+
+                        local matches = self:findLocalMatches(raw)
+                        if #matches > 0 then
+                            local first = matches[1]
+                            self.active_sector = first.sec.id
+                            if self.active_region ~= "ALL" and self.active_region ~= first.st.region then
+                                self.active_region = "ALL"
+                            end
+                            if is_peers and #matches == 1 then
+                                self.checked[first.st.code] = true
+                            end
+                            self:rebuildPreservingScroll()
+
+                            local lines = { string.format("找到 %d 筆符合「%s」：", #matches, raw) }
+                            local lim = math.min(#matches, 10)
+                            for i = 1, lim do
+                                local m = matches[i]
+                                local r_s = GlobalCatalog.REGION_SHORT[m.st.region] or m.st.region or ""
+                                lines[#lines + 1] = string.format("• [%s] %s（%s）— %s", r_s, m.st.name or m.st.code, m.st.code, m.sec.label or "")
+                            end
+                            if #matches > lim then
+                                lines[#lines + 1] = string.format("…另有 %d 筆", #matches - lim)
+                            end
+                            if is_peers and #matches == 1 then
+                                lines[#lines + 1] = "已自動勾選該檔個股。"
+                            end
+                            UIManager:show(InfoMessage:new{
+                                text = table.concat(lines, "\n"),
+                                timeout = 4,
+                            })
+                            return
+                        end
+
+                        -- Not found locally: if pure Chinese / non-ASCII, report not found in catalog
+                        local has_non_ascii = (raw:match("[\128-\255]") ~= nil)
+                        if has_non_ascii then
+                            UIManager:show(InfoMessage:new{
+                                text = string.format("在國際同業清單中找不到「%s」。\n如需新增國外個股，請改輸入英文／數字代號（如 NVDA、7203.T）。", raw),
+                                timeout = 3.5,
+                            })
+                            return
+                        end
+
+                        -- ASCII ticker not in local catalog: query Yahoo Finance online
+                        local raw_code, custom_name = raw:match("^(%S+)%s+(.+)$")
+                        if not raw_code then
+                            raw_code = raw
+                            custom_name = nil
+                        end
+                        local norm_code = raw_code:upper()
+
+                        local function doLookup()
+                            local loading = InfoMessage:new{ text = "正在搜尋 " .. norm_code .. "…" }
+                            UIManager:show(loading)
+                            UIManager:forceRePaint()
+
+                            local ok, q, err = pcall(TwseApi.lookupGlobalStock, norm_code, custom_name)
+                            UIManager:close(loading)
+                            if not ok then
+                                err = "輸入個股代號不存在"
+                                q = nil
+                            end
+                            if not q then
+                                UIManager:show(InfoMessage:new{
+                                    text = (err and err ~= "" and not tostring(err):find("HTTP", 1, true))
+                                        and err or "輸入個股代號不存在",
+                                    timeout = 3,
+                                })
+                                return
+                            end
+
+                            local entry = {
+                                code = q.code,
+                                ex = "global",
+                                name = (custom_name and custom_name ~= "") and custom_name or q.name or q.code,
+                                region = q.region,
+                                currency = q.currency,
+                                decimals = q.decimals,
+                            }
+
+                            if is_edit or is_peers then
+                                if self.active_region ~= "ALL" and q.region ~= self.active_region then
+                                    local want_lbl = GlobalCatalog.REGION_LABEL[self.active_region] or self.active_region
+                                    local got_lbl = GlobalCatalog.REGION_LABEL[q.region] or q.region
+                                    UIManager:show(InfoMessage:new{
+                                        text = string.format("代號「%s」屬於%s，不屬於目前選擇的「%s」，無法加入。", q.code, got_lbl, want_lbl),
+                                        timeout = 3,
+                                    })
+                                    return
+                                end
+                                if sec_cur then
+                                    local dup = false
+                                    for _, st in ipairs(sec_cur.stocks or {}) do
+                                        if st.code == entry.code then dup = true; break end
+                                    end
+                                    if not dup then
+                                        table.insert(sec_cur.stocks, {
+                                            code = entry.code,
+                                            name = entry.name,
+                                            region = entry.region,
+                                            currency = entry.currency,
+                                            decimals = entry.decimals,
+                                        })
+                                        if is_edit then
+                                            self._draft_dirty = true
+                                        else
+                                            self:persistSectors()
+                                        end
+                                    end
+                                end
+                                if is_peers then
+                                    self.checked[entry.code] = true
+                                    self.custom_entries[entry.code] = entry
+                                end
+                                self:rebuildPreservingScroll()
+                                UIManager:show(InfoMessage:new{
+                                    text = string.format("已加入 %s（%s）至「%s」", entry.name, entry.code, sec_cur and sec_cur.label or ""),
+                                    timeout = 2.5,
+                                })
+                            else
+                                local r_lbl = GlobalCatalog.REGION_LABEL[q.region] or q.region or ""
+                                UIManager:show(InfoMessage:new{
+                                    text = string.format(
+                                        "%s（%s）\n市場：%s · 現價：%s %s\n尚未收錄於國際同業清單（可點右上角鉛筆進入編輯後新增）。",
+                                        entry.name, entry.code, r_lbl,
+                                        TwseApi.formatQuotePrice(q, q.price), q.currency or ""
+                                    ),
+                                    timeout = 4,
+                                })
+                            end
+                        end
+
+                        if NetworkMgr and NetworkMgr.runWhenOnline then
+                            NetworkMgr:runWhenOnline(doLookup)
+                        else
+                            doLookup()
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:nextTick(function()
+        UIManager:show(dialog)
+        dialog:onShowKeyboard()
+    end)
 end
 
 --- Search (or add) a global ticker.
@@ -756,18 +912,66 @@ function PickerDialog:confirmSelection()
             self.on_confirm(result)
         end
     else
-        -- catalog mode edit apply
-        self:applyEditMode()
+        -- catalog mode edit commit
+        self:commitAndExitEditMode(false)
     end
 end
 
+function PickerDialog:getStockDisplayConfig()
+    if self.plugin and self.plugin.getStockDisplayConfig then
+        return self.plugin:getStockDisplayConfig()
+    end
+    return {
+        font_name = 17,
+        font_code = 12,
+        row_height = 48,
+    }
+end
+
+local function buildInlineNameAndSub(title_zh, subtitle, avail_w, f_name, f_code, bold_name)
+    local sub_txt = tostring(subtitle or "")
+    if sub_txt == "" then
+        return TextWidget:new{
+            text = title_zh,
+            face = Font:getFace("cfont", f_name),
+            bold = bold_name,
+            fgcolor = Blitbuffer.COLOR_BLACK,
+            max_width = avail_w,
+        }
+    end
+    local gap = Screen:scaleBySize(6)
+    local sub_tw = TextWidget:new{
+        text = sub_txt,
+        face = Font:getFace("cfont", f_code),
+        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+    }
+    local sub_w = sub_tw:getSize().w
+    local name_max_w = math.max(Screen:scaleBySize(40), avail_w - sub_w - gap)
+    return HorizontalGroup:new{
+        align = "bottom",
+        TextWidget:new{
+            text = title_zh,
+            face = Font:getFace("cfont", f_name),
+            bold = bold_name,
+            fgcolor = Blitbuffer.COLOR_BLACK,
+            max_width = name_max_w,
+        },
+        HorizontalSpan:new{ width = gap },
+        sub_tw,
+    }
+end
+
 function PickerDialog:buildCheckItemRow(code, title_zh, subtitle, row_w, is_checked, manage_sec, manage_st)
-    local row_h = Screen:scaleBySize(52)
+    local cfg = self:getStockDisplayConfig()
+    local is_peer_or_catalog = (self.mode == "catalog" or self.mode == "peers")
+    local row_h = Screen:scaleBySize(is_peer_or_catalog and (tonumber(cfg.row_height) or 48) or 52)
+    local f_name = is_peer_or_catalog and (tonumber(cfg.font_name) or 17) or 18
+    local f_code = is_peer_or_catalog and (tonumber(cfg.font_code) or 12) or 14
     local box_w = Screen:scaleBySize(42)
 
     local row_widget
     if self.manage_mode and manage_sec and manage_st then
-        -- Fig22: Pencil icon replaces "改名" text button + ✕ delete button
+        -- Edit mode: inline name + ticker/currency on left; doubled (2x) spacing between pencil & ✕ on right
         local edit_btn = IconButton:new{
             icon_name = "pencil",
             icon_size = Screen:scaleBySize(18),
@@ -792,7 +996,7 @@ function PickerDialog:buildCheckItemRow(code, title_zh, subtitle, row_w, is_chec
         local act_grp = HorizontalGroup:new{
             align = "center",
             edit_btn,
-            HorizontalSpan:new{ width = Screen:scaleBySize(5) },
+            HorizontalSpan:new{ width = Screen:scaleBySize(10) },
             del_btn,
         }
         local act_w = act_grp:getSize().w + Screen:scaleBySize(6)
@@ -801,22 +1005,7 @@ function PickerDialog:buildCheckItemRow(code, title_zh, subtitle, row_w, is_chec
             align = "center",
             LeftContainer:new{
                 dimen = Geom:new{ w = left_w, h = row_h },
-                VerticalGroup:new{
-                    align = "left",
-                    TextWidget:new{
-                        text = title_zh,
-                        face = Font:getFace("cfont", 17),
-                        bold = true,
-                        fgcolor = Blitbuffer.COLOR_BLACK,
-                        max_width = left_w - Screen:scaleBySize(6),
-                    },
-                    TextWidget:new{
-                        text = subtitle,
-                        face = Font:getFace("cfont", 12),
-                        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-                        max_width = left_w - Screen:scaleBySize(6),
-                    },
-                },
+                buildInlineNameAndSub(title_zh, subtitle, left_w - Screen:scaleBySize(6), f_name, f_code, true),
             },
             RightContainer:new{
                 dimen = Geom:new{ w = act_w, h = row_h },
@@ -824,39 +1013,47 @@ function PickerDialog:buildCheckItemRow(code, title_zh, subtitle, row_w, is_chec
             },
         }
     elseif self.mode == "catalog" then
-        -- Fig21 view mode: read-only row without checkbox (cannot select)
-        local right_w = math.floor(row_w * 0.40)
-        local left_w = math.max(Screen:scaleBySize(100), row_w - right_w)
+        -- Normal view mode: single-line Chinese name + ticker/currency immediately after, honoring 個股顯示調整
         row_widget = FrameContainer:new{
             width = row_w,
             bordersize = 0,
             margin = 0,
             padding = 0,
             background = Blitbuffer.COLOR_WHITE,
-            HorizontalGroup:new{
-                align = "center",
-                LeftContainer:new{
-                    dimen = Geom:new{ w = left_w, h = row_h },
-                    TextWidget:new{
-                        text = title_zh,
-                        face = Font:getFace("cfont", 18),
-                        fgcolor = Blitbuffer.COLOR_BLACK,
-                        max_width = left_w - Screen:scaleBySize(6),
-                    },
-                },
-                RightContainer:new{
-                    dimen = Geom:new{ w = right_w, h = row_h },
-                    TextWidget:new{
-                        text = subtitle,
-                        face = Font:getFace("cfont", 14),
-                        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-                        max_width = right_w - Screen:scaleBySize(4),
-                    },
-                },
+            LeftContainer:new{
+                dimen = Geom:new{ w = row_w, h = row_h },
+                buildInlineNameAndSub(title_zh, subtitle, row_w - Screen:scaleBySize(6), f_name, f_code, false),
             },
         }
+    elseif self.mode == "peers" then
+        -- Peer selection mode: checkbox + inline Chinese name + ticker/currency honoring 個股顯示調整
+        local content_w_inner = math.max(Screen:scaleBySize(80), row_w - box_w)
+        local box_text = is_checked and "☑" or "☐"
+        local row_group = HorizontalGroup:new{
+            align = "center",
+            LeftContainer:new{
+                dimen = Geom:new{ w = box_w, h = row_h },
+                TextWidget:new{
+                    text = box_text,
+                    face = Font:getFace("tfont", 22),
+                    bold = is_checked,
+                    fgcolor = is_checked and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY,
+                },
+            },
+            LeftContainer:new{
+                dimen = Geom:new{ w = content_w_inner, h = row_h },
+                buildInlineNameAndSub(title_zh, subtitle, content_w_inner - Screen:scaleBySize(6), f_name, f_code, is_checked),
+            },
+        }
+        row_widget = CheckRow:new{
+            content = row_group,
+            show_parent = self,
+            on_tap = function()
+                self:toggleCode(code)
+            end,
+        }
     else
-        -- Selectable checkbox row (indices picker & + 國際同業 page picker)
+        -- Indices picker mode
         local right_w = math.floor(row_w * 0.36)
         local left_w = math.max(Screen:scaleBySize(80), row_w - box_w - right_w)
         local box_text = is_checked and "☑" or "☐"
@@ -1018,6 +1215,17 @@ function PickerDialog:buildUI()
 
     local right_hdr
     if self.mode == "catalog" then
+        -- Fig2 & Fig2-1: Magnifying glass search icon sits to the left of the pencil edit icon in BOTH view & edit mode
+        local hdr_search_btn = IconButton:new{
+            icon_name = "search",
+            icon_size = Screen:scaleBySize(22),
+            bordersize = Size.border.default,
+            radius = Size.radius.window,
+            padding_h = Screen:scaleBySize(10),
+            padding_v = Screen:scaleBySize(6),
+            show_parent = self,
+            callback = function() self:openCatalogSearchDialog() end,
+        }
         local manage_btn = IconButton:new{
             icon_name = "pencil",
             icon_size = Screen:scaleBySize(22),
@@ -1031,7 +1239,26 @@ function PickerDialog:buildUI()
         }
         right_hdr = HorizontalGroup:new{
             align = "center",
+            hdr_search_btn,
+            HorizontalSpan:new{ width = Screen:scaleBySize(8) },
             manage_btn,
+            HorizontalSpan:new{ width = Screen:scaleBySize(8) },
+            close_btn,
+        }
+    elseif self.mode == "peers" then
+        local hdr_search_btn = IconButton:new{
+            icon_name = "search",
+            icon_size = Screen:scaleBySize(22),
+            bordersize = Size.border.default,
+            radius = Size.radius.window,
+            padding_h = Screen:scaleBySize(10),
+            padding_v = Screen:scaleBySize(6),
+            show_parent = self,
+            callback = function() self:openCatalogSearchDialog() end,
+        }
+        right_hdr = HorizontalGroup:new{
+            align = "center",
+            hdr_search_btn,
             HorizontalSpan:new{ width = Screen:scaleBySize(8) },
             close_btn,
         }
@@ -1100,16 +1327,6 @@ function PickerDialog:buildUI()
                 }
             end
             local mg_icon_sz = Screen:scaleBySize(19)
-            local search_icon_btn = IconButton:new{
-                icon_name = "search",
-                icon_size = mg_icon_sz,
-                bordersize = Size.border.default,
-                radius = Size.radius.button,
-                padding_h = Screen:scaleBySize(7),
-                padding_v = Screen:scaleBySize(5),
-                show_parent = self,
-                callback = function() self:openSymbolSearchDialog(true) end,
-            }
             local undo_icon_btn = IconButton:new{
                 icon_name = "undo",
                 icon_size = mg_icon_sz,
@@ -1120,13 +1337,12 @@ function PickerDialog:buildUI()
                 show_parent = self,
                 callback = function() self:undoActiveCategoryEdits() end,
             }
-            -- Fig38: [+ 新增類別] [類別改名] [刪除類別] [+ 加入個股] [🔍] [↶] (wraps cleanly if screen is narrow)
+            -- Fig2-1: Search icon moved to top-right left of pencil; edit row has [+ 新增類別] [類別改名] [刪除類別] [+ 加入個股] [↶]
             local mg_btns = {
                 mgBtn("+ 新增類別", true, function() self:openAddCategoryDialog() end),
                 mgBtn("類別改名", false, function() self:openRenameCategoryDialog() end),
                 mgBtn("刪除類別", false, function() self:deleteActiveCategory() end),
                 mgBtn("+ 加入個股", true, function() self:openSymbolSearchDialog(true) end),
-                search_icon_btn,
                 undo_icon_btn,
             }
             local mg_vg = VerticalGroup:new{ align = "left" }
@@ -1210,7 +1426,7 @@ function PickerDialog:buildUI()
                     TextWidget:new{
                         text = self.manage_mode
                             and "此類別於本市場尚無個股，請點上方「+ 加入個股」新增。"
-                            or "此市場於本類別暫無個股，請切換市場或點「代號搜尋」。",
+                            or "此市場於本類別暫無個股，請切換市場或點右上角放大鏡搜尋。",
                         face = Font:getFace("cfont", 14),
                         fgcolor = Blitbuffer.COLOR_DARK_GRAY,
                         max_width = list_w - Screen:scaleBySize(32),
@@ -1220,10 +1436,9 @@ function PickerDialog:buildUI()
         end
     end
 
-    -- Footer action bar (fig38: removed completely in catalog edit mode)
+    -- Footer action bar (fig2 & fig2-1: removed completely in catalog mode; peers mode keeps only 套用)
     local footer_btns = { align = "center" }
     local status_str = ""
-    local gap_b = Screen:scaleBySize(8)
     local has_footer = true
 
     if self.mode == "indices" then
@@ -1241,48 +1456,12 @@ function PickerDialog:buildUI()
             callback = function() self:confirmSelection() end,
         }
     elseif self.mode == "catalog" then
+        -- Fig2 & Fig2-1: Search icon moved to top-right left of pencil -> NO bottom footer in view or edit mode!
         status_str = ""
-        if self.manage_mode then
-            -- Fig38: No bottom footer in edit mode (search & undo icons are in top edit bar)
-            has_footer = false
-        else
-            -- View mode: ONLY "代號搜尋" aligned at far right
-            footer_btns[#footer_btns + 1] = Button:new{
-                text = "代號搜尋",
-                text_font_size = 15,
-                bordersize = Size.border.default,
-                radius = Size.radius.window,
-                padding_h = Screen:scaleBySize(12),
-                padding_v = Screen:scaleBySize(7),
-                show_parent = self,
-                callback = function() self:openSymbolSearchDialog(false) end,
-            }
-        end
+        has_footer = false
     else
-        -- mode == "peers" (selecting peers for active watchlist page from "+ 國際同業")
+        -- mode == "peers": search icon in top-right, Return icon closes without saving -> ONLY 套用 in footer!
         status_str = string.format("已勾選 %d 檔", self:countChecked())
-        footer_btns[#footer_btns + 1] = Button:new{
-            text = "代號搜尋",
-            text_font_size = 15,
-            bordersize = Size.border.default,
-            radius = Size.radius.window,
-            padding_h = Screen:scaleBySize(10),
-            padding_v = Screen:scaleBySize(7),
-            show_parent = self,
-            callback = function() self:openSymbolSearchDialog(true) end,
-        }
-        footer_btns[#footer_btns + 1] = HorizontalSpan:new{ width = gap_b }
-        footer_btns[#footer_btns + 1] = Button:new{
-            text = "取消",
-            text_font_size = 15,
-            bordersize = Size.border.default,
-            radius = Size.radius.window,
-            padding_h = Screen:scaleBySize(12),
-            padding_v = Screen:scaleBySize(7),
-            show_parent = self,
-            callback = function() UIManager:close(self) end,
-        }
-        footer_btns[#footer_btns + 1] = HorizontalSpan:new{ width = gap_b }
         footer_btns[#footer_btns + 1] = Button:new{
             text = "套用",
             text_font_size = 16,

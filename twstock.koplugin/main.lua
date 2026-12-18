@@ -407,6 +407,182 @@ function TwStock:saveCustomCatalogSectors(sectors)
 end
 
 --------------------------------------------------------------------------------
+-- Customizable Stock Table Display Settings (Font Sizes, Column Widths, Row Height)
+--------------------------------------------------------------------------------
+
+TwStock.DEFAULT_STOCK_DISPLAY = {
+    font_name = 17,
+    font_code = 12,
+    font_price = 16,
+    font_change = 14,
+    font_pct = 14,
+    font_vol = 13,
+    w_name = 38,
+    w_price = 17,
+    w_change = 15,
+    w_pct = 14,
+    w_vol = 16,
+    row_height = 48,
+}
+
+local STOCK_DISPLAY_BOUNDS = {
+    font_name = { 10, 26 },
+    font_code = { 8, 22 },
+    font_price = { 10, 26 },
+    font_change = { 10, 24 },
+    font_pct = { 10, 24 },
+    font_vol = { 9, 22 },
+    w_name = { 15, 65 },
+    w_price = { 8, 40 },
+    w_change = { 8, 35 },
+    w_pct = { 8, 35 },
+    w_vol = { 8, 40 },
+    row_height = { 34, 90 },
+}
+
+local function clampDisplayValue(key, val)
+    local def = TwStock.DEFAULT_STOCK_DISPLAY[key]
+    local n = tonumber(val)
+    if not n then return def end
+    n = math.floor(n + 0.5)
+    local b = STOCK_DISPLAY_BOUNDS[key]
+    if b then
+        if n < b[1] then n = b[1] end
+        if n > b[2] then n = b[2] end
+    end
+    return n
+end
+
+function TwStock:getStockDisplayConfig()
+    local saved = self.settings:readSetting("stock_display")
+    local cfg = {}
+    for k, def_v in pairs(TwStock.DEFAULT_STOCK_DISPLAY) do
+        cfg[k] = clampDisplayValue(k, (type(saved) == "table") and saved[k] or def_v)
+    end
+    return cfg
+end
+
+function TwStock:saveStockDisplayConfig(cfg)
+    if type(cfg) ~= "table" then return end
+    local clean = {}
+    for k, def_v in pairs(TwStock.DEFAULT_STOCK_DISPLAY) do
+        clean[k] = clampDisplayValue(k, cfg[k] ~= nil and cfg[k] or def_v)
+    end
+    self.settings:saveSetting("stock_display", clean)
+    self.settings:flush()
+    -- Pre-"開啟" menu display settings save immediately on the spot without triggering exit export prompt
+    if not self:hasUnexportedChanges() then
+        pcall(self.exportSettingsToFile, self, self:getBackupPath())
+    end
+    if self._viewer and not self._viewer._closed then
+        self._viewer._last_view_fp = nil
+        self._viewer:rebuildAndRepaint("ui")
+    end
+end
+
+function TwStock:setStockDisplayField(key, val)
+    if TwStock.DEFAULT_STOCK_DISPLAY[key] == nil then return end
+    local cfg = self:getStockDisplayConfig()
+    cfg[key] = clampDisplayValue(key, val)
+    self:saveStockDisplayConfig(cfg)
+end
+
+function TwStock:resetStockDisplayConfig()
+    local clean = {}
+    for k, v in pairs(TwStock.DEFAULT_STOCK_DISPLAY) do
+        clean[k] = v
+    end
+    self.settings:saveSetting("stock_display", clean)
+    self.settings:flush()
+    if not self:hasUnexportedChanges() then
+        pcall(self.exportSettingsToFile, self, self:getBackupPath())
+    end
+    if self._viewer and not self._viewer._closed then
+        self._viewer._last_view_fp = nil
+        self._viewer:rebuildAndRepaint("ui")
+    end
+end
+
+function TwStock:getNormalizedColumnPercents()
+    local cfg = self:getStockDisplayConfig()
+    local tot = cfg.w_name + cfg.w_price + cfg.w_change + cfg.w_pct + cfg.w_vol
+    if tot <= 0 then tot = 100 end
+    local pn = math.floor(cfg.w_name * 100 / tot + 0.5)
+    local pp = math.floor(cfg.w_price * 100 / tot + 0.5)
+    local pc = math.floor(cfg.w_change * 100 / tot + 0.5)
+    local ppct = math.floor(cfg.w_pct * 100 / tot + 0.5)
+    local pv = math.max(1, 100 - pn - pp - pc - ppct)
+    return {
+        w_name = pn,
+        w_price = pp,
+        w_change = pc,
+        w_pct = ppct,
+        w_vol = pv,
+    }
+end
+
+function TwStock:openDisplaySpinDialog(key, title_txt, info_txt, step_v, unit_str, touchmenu_instance)
+    local cfg = self:getStockDisplayConfig()
+    local cur_val = cfg[key] or TwStock.DEFAULT_STOCK_DISPLAY[key]
+    local def_val = TwStock.DEFAULT_STOCK_DISPLAY[key]
+    local b = STOCK_DISPLAY_BOUNDS[key] or { 8, 90 }
+    local min_v, max_v = b[1], b[2]
+    local step = step_v or 1
+
+    local ok_sw, SpinWidget = pcall(require, "ui/widget/spinwidget")
+    if ok_sw and SpinWidget then
+        local spin = SpinWidget:new{
+            value = cur_val,
+            value_min = min_v,
+            value_max = max_v,
+            value_step = step,
+            value_hold_step = step * 5,
+            default_value = def_val,
+            unit = unit_str or "",
+            title_text = title_txt,
+            info_text = info_txt,
+            callback = function(s)
+                self:setStockDisplayField(key, s.value)
+                if touchmenu_instance and touchmenu_instance.updateItems then
+                    touchmenu_instance:updateItems()
+                end
+            end,
+        }
+        UIManager:show(spin)
+        return
+    end
+
+    -- Fallback when SpinWidget is unavailable
+    local dialog
+    dialog = InputDialog:new{
+        title = title_txt,
+        description = string.format("%s（範圍 %d～%d，預設 %d）", info_txt or "", min_v, max_v, def_val),
+        input = tostring(cur_val),
+        input_type = "number",
+        buttons = {
+            {
+                { text = "關閉", id = "close", callback = function() UIManager:close(dialog) end },
+                {
+                    text = "儲存",
+                    is_enter_default = true,
+                    callback = function()
+                        local nv = tonumber(dialog:getInputText())
+                        if not nv then return end
+                        UIManager:close(dialog)
+                        self:setStockDisplayField(key, nv)
+                        if touchmenu_instance and touchmenu_instance.updateItems then
+                            touchmenu_instance:updateItems()
+                        end
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+--------------------------------------------------------------------------------
 -- Unexported-Change Tracking & Confirmation Prompt (Fig22 / Fig23)
 --------------------------------------------------------------------------------
 
@@ -781,6 +957,7 @@ function TwStock:buildBackupPayload()
         custom_news_sources = TwseApi.getNewsSources(),
         alerts = self:getAlerts(),
         peer_display_mode = self:getPeerDisplayMode(),
+        stock_display = self:getStockDisplayConfig(),
         refresh_mode = self:getRefreshMode(),
         keep_awake = self:isKeepAwake(),
         full_refresh_every = self:getFullRefreshEvery(),
@@ -855,6 +1032,13 @@ function TwStock:applyBackupPayload(data)
     end
     if data.peer_display_mode == "indent" or data.peer_display_mode == "grouped" then
         self.settings:saveSetting("peer_display_mode", data.peer_display_mode)
+    end
+    if type(data.stock_display) == "table" then
+        local clean_disp = {}
+        for k, def_v in pairs(TwStock.DEFAULT_STOCK_DISPLAY) do
+            clean_disp[k] = clampDisplayValue(k, data.stock_display[k] ~= nil and data.stock_display[k] or def_v)
+        end
+        self.settings:saveSetting("stock_display", clean_disp)
     end
     if data.refresh_mode ~= nil then
         local rm = tonumber(data.refresh_mode)
@@ -2104,6 +2288,148 @@ function TwStock:addToMainMenu(menu_items)
                 callback = function()
                     self:openViewer("indices")
                 end,
+            },
+            {
+                text = _("個股顯示調整"),
+                sub_item_table = {
+                    {
+                        text = _("字體大小"),
+                        sub_item_table = {
+                            {
+                                text_func = function()
+                                    return string.format("股票名稱字體：%d", self:getStockDisplayConfig().font_name)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("font_name", "股票名稱字體", "調整股票名稱字體大小", 1, " pt", tm)
+                                end,
+                            },
+                            {
+                                text_func = function()
+                                    return string.format("股票代號字體：%d", self:getStockDisplayConfig().font_code)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("font_code", "股票代號字體", "調整名稱右側代號字體大小", 1, " pt", tm)
+                                end,
+                            },
+                            {
+                                text_func = function()
+                                    return string.format("成交價字體：%d", self:getStockDisplayConfig().font_price)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("font_price", "成交價字體", "調整成交價欄位字體大小", 1, " pt", tm)
+                                end,
+                            },
+                            {
+                                text_func = function()
+                                    return string.format("漲跌字體：%d", self:getStockDisplayConfig().font_change)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("font_change", "漲跌字體", "調整漲跌欄位字體大小", 1, " pt", tm)
+                                end,
+                            },
+                            {
+                                text_func = function()
+                                    return string.format("漲跌幅字體：%d", self:getStockDisplayConfig().font_pct)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("font_pct", "漲跌幅字體", "調整漲跌幅欄位字體大小", 1, " pt", tm)
+                                end,
+                            },
+                            {
+                                text_func = function()
+                                    return string.format("量／幣別字體：%d", self:getStockDisplayConfig().font_vol)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("font_vol", "量／幣別字體", "調整量／幣別欄位字體大小", 1, " pt", tm)
+                                end,
+                            },
+                        },
+                    },
+                    {
+                        text = _("欄寬分配"),
+                        sub_item_table = {
+                            {
+                                text_func = function()
+                                    local p = self:getNormalizedColumnPercents()
+                                    return string.format("股票欄寬：%d%%", p.w_name)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("w_name", "股票欄寬比重", "調整股票欄位寬度比例（系統會自動按總寬 100% 分配）", 1, " %", tm)
+                                end,
+                            },
+                            {
+                                text_func = function()
+                                    local p = self:getNormalizedColumnPercents()
+                                    return string.format("成交價欄寬：%d%%", p.w_price)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("w_price", "成交價欄寬比重", "調整成交價欄位寬度比例（系統會自動按總寬 100% 分配）", 1, " %", tm)
+                                end,
+                            },
+                            {
+                                text_func = function()
+                                    local p = self:getNormalizedColumnPercents()
+                                    return string.format("漲跌欄寬：%d%%", p.w_change)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("w_change", "漲跌欄寬比重", "調整漲跌欄位寬度比例（系統會自動按總寬 100% 分配）", 1, " %", tm)
+                                end,
+                            },
+                            {
+                                text_func = function()
+                                    local p = self:getNormalizedColumnPercents()
+                                    return string.format("漲跌幅欄寬：%d%%", p.w_pct)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("w_pct", "漲跌幅欄寬比重", "調整漲跌幅欄位寬度比例（系統會自動按總寬 100% 分配）", 1, " %", tm)
+                                end,
+                            },
+                            {
+                                text_func = function()
+                                    local p = self:getNormalizedColumnPercents()
+                                    return string.format("量／幣別欄寬：%d%%", p.w_vol)
+                                end,
+                                keep_menu_open = true,
+                                callback = function(tm)
+                                    self:openDisplaySpinDialog("w_vol", "量／幣別欄寬比重", "調整量／幣別欄位寬度比例（系統會自動按總寬 100% 分配）", 1, " %", tm)
+                                end,
+                            },
+                        },
+                    },
+                    {
+                        text_func = function()
+                            return string.format("列高設定：%d", self:getStockDisplayConfig().row_height)
+                        end,
+                        keep_menu_open = true,
+                        callback = function(tm)
+                            self:openDisplaySpinDialog("row_height", "個股列高", "調整每一列個股的高度（範圍 34～90，預設 48）", 2, "", tm)
+                        end,
+                    },
+                    {
+                        text = _("還原預設"),
+                        keep_menu_open = true,
+                        callback = function(tm)
+                            self:resetStockDisplayConfig()
+                            if tm and tm.updateItems then
+                                tm:updateItems()
+                            end
+                            UIManager:show(InfoMessage:new{
+                                text = "已還原個股顯示預設值。",
+                                timeout = 1.8,
+                            })
+                        end,
+                    },
+                },
             },
             {
                 text = _("設定備份與還原"),
