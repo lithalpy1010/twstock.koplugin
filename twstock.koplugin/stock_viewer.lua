@@ -34,6 +34,7 @@ local InputDialog = require("ui/widget/inputdialog")
 local LeftContainer = require("ui/widget/container/leftcontainer")
 local LineWidget = require("ui/widget/linewidget")
 local NetworkMgr = require("ui/network/manager")
+local OverlapGroup = require("ui/widget/overlapgroup")
 local RightContainer = require("ui/widget/container/rightcontainer")
 local ScrollableContainer = require("ui/widget/container/scrollablecontainer")
 local Size = require("ui/size")
@@ -74,6 +75,7 @@ local StockRow = InputContainer:extend{
     on_tap = nil,
     show_parent = nil,
     bg_color = nil,
+    tap_allow_micro_swipe = false,
 }
 
 function StockRow:init()
@@ -93,12 +95,21 @@ function StockRow:init()
             TapStockRow = {
                 GestureRange:new{
                     ges = "tap",
-                    range = function()
-                        return self.dimen
-                    end,
+                    range = self.dimen,
                 },
             },
         }
+        -- On high-DPI Kindle Scribe (300ppi), slight finger jitter during a quick tap often emits
+        -- a short swipe instead of a pure tap; accept tiny swipes (<=42dp) as taps while letting
+        -- real scroll swipes propagate cleanly to ScrollableContainer.
+        if self.tap_allow_micro_swipe then
+            self.ges_events.MicroSwipeStockRow = {
+                GestureRange:new{
+                    ges = "swipe",
+                    range = self.dimen,
+                },
+            }
+        end
     end
 end
 
@@ -114,9 +125,21 @@ function StockRow:paintTo(bb, x, y)
     end
 end
 
-function StockRow:onTapStockRow()
+function StockRow:onTapStockRow(_, ges)
     if self.on_tap then
-        self.on_tap()
+        self.on_tap(ges)
+        return true
+    end
+    return false
+end
+
+function StockRow:onMicroSwipeStockRow(_, ges)
+    if not self.tap_allow_micro_swipe or not self.on_tap or not ges then
+        return false
+    end
+    local max_dist = Screen:scaleBySize(42)
+    if type(ges.distance) == "number" and ges.distance <= max_dist then
+        self.on_tap(ges)
         return true
     end
     return false
@@ -185,6 +208,73 @@ function PageTabButton:paintTo(bb, x, y)
 end
 
 function PageTabButton:onTapPageTab()
+    if self.callback then
+        self.callback()
+    end
+    return true
+end
+
+-- Compact high-contrast corner insert button ("←" / "→") for index card insertion reordering
+local InsertSlotButton = InputContainer:extend{
+    text = "",
+    width = nil,
+    height = nil,
+    show_parent = nil,
+    callback = nil,
+}
+
+function InsertSlotButton:init()
+    local border_sz = Size.border.thin
+    local pad_h = Screen:scaleBySize(2)
+    local w = math.max(Screen:scaleBySize(24), self.width or Screen:scaleBySize(36))
+    local h = math.max(Screen:scaleBySize(22), self.height or Screen:scaleBySize(26))
+    local inner_w = math.max(Screen:scaleBySize(14), w - border_sz * 2 - pad_h * 2)
+    local inner_h = math.max(Screen:scaleBySize(16), h - border_sz * 2)
+
+    self.frame = FrameContainer:new{
+        width = w,
+        bordersize = border_sz,
+        radius = Size.radius.button,
+        color = Blitbuffer.COLOR_BLACK,
+        background = Blitbuffer.COLOR_WHITE,
+        padding_left = pad_h,
+        padding_right = pad_h,
+        padding_top = 0,
+        padding_bottom = 0,
+        show_parent = self.show_parent,
+        CenterContainer:new{
+            dimen = Geom:new{ w = inner_w, h = inner_h },
+            TextWidget:new{
+                text = self.text or "",
+                face = Font:getFace("cfont", 15),
+                bold = true,
+                fgcolor = Blitbuffer.COLOR_BLACK,
+                max_width = inner_w,
+            },
+        },
+    }
+    self[1] = self.frame
+    local fsz = self.frame:getSize()
+    self.dimen = Geom:new{ x = 0, y = 0, w = fsz.w, h = fsz.h }
+    self.ges_events = {
+        TapInsertSlot = {
+            GestureRange:new{
+                ges = "tap",
+                range = self.dimen,
+            },
+        },
+    }
+end
+
+function InsertSlotButton:paintTo(bb, x, y)
+    self.dimen.x = x
+    self.dimen.y = y
+    if self.frame then
+        self.frame:paintTo(bb, x, y)
+    end
+end
+
+function InsertSlotButton:onTapInsertSlot()
     if self.callback then
         self.callback()
     end
@@ -459,13 +549,10 @@ function StockViewer:init()
     self._last_view_fp = nil
 
     -- Long-press drag-and-drop gestures + edit-mode card tap fallback using static fullscreen Geom range
-    -- (compatible with all Kindle & Android KOReader GestureRange implementations)
+    -- (no double_tap handler so Kindle Scribe never delays or merges single-tap selection)
     self.ges_events = {
         IndexEditTapFallback = {
             GestureRange:new{ ges = "tap", range = self.dimen },
-        },
-        IndexEditDoubleTapFallback = {
-            GestureRange:new{ ges = "double_tap", range = self.dimen },
         },
         HoldDragStart = {
             GestureRange:new{ ges = "hold", range = self.dimen },
@@ -2088,15 +2175,39 @@ function StockViewer:findRenderedIndexCardAt(abs_x, abs_y, allow_nearest)
     return nil
 end
 
---- Tap an index card in index edit mode to pick it, then tap any target card to move it there.
-function StockViewer:togglePickIndexCard(code)
+--- Determine whether an X coordinate falls in the left half ("before") or right half ("after") of a rendered index card.
+function StockViewer:getIndexCardInsertPosition(code, pos_x)
+    if not code or type(pos_x) ~= "number" then
+        return "before"
+    end
+    local cards = self._rendered_index_cards
+    if cards then
+        for _, c in ipairs(cards) do
+            if c.code == code then
+                if type(c.screen_x) == "number" and (c.screen_w or 0) > 0 then
+                    local mid_x = c.screen_x + c.screen_w * 0.5
+                    return (pos_x >= mid_x) and "after" or "before"
+                elseif type(c.x_offset) == "number" and (c.w or 0) > 0 then
+                    local sc_x = (self.scroll_container and self.scroll_container.dimen and self.scroll_container.dimen.x) or 0
+                    local mid_x = sc_x + c.x_offset + c.w * 0.5
+                    return (pos_x >= mid_x) and "after" or "before"
+                end
+                break
+            end
+        end
+    end
+    return "before"
+end
+
+--- Tap an index card in index edit mode to pick it, then choose insert before/after on any target card.
+function StockViewer:togglePickIndexCard(code, insert_pos)
     if not self.index_edit_mode or not code then return end
-    local is_color = (Screen.isColorScreen and Screen:isColorScreen()) and true or false
     if self._idx_picked_code == nil then
         self._idx_picked_code = code
         UIManager:nextTick(function()
             if self._closed then return end
-            self:rebuildAndRepaint(is_color and "ui" or "fast")
+            -- Use crisp grayscale "ui" waveform (NOT 1-bit "fast" A2) so Kindle Scribe never blurs text/banners
+            self:rebuildAndRepaint("ui")
             UIManager:forceRePaint()
         end)
     elseif self._idx_picked_code == code then
@@ -2109,7 +2220,15 @@ function StockViewer:togglePickIndexCard(code)
     else
         local src = self._idx_picked_code
         self._idx_picked_code = nil
-        self:reorderIndexCardTo(src, code)
+        local moved = self:reorderIndexCardTo(src, code, insert_pos or "before")
+        if not moved then
+            -- No-op insertion (card is already in that exact slot): clear selection highlight cleanly
+            UIManager:nextTick(function()
+                if self._closed then return end
+                self:rebuildAndRepaint("ui")
+                UIManager:forceRePaint()
+            end)
+        end
     end
 end
 
@@ -2127,15 +2246,19 @@ function StockViewer:onIndexEditTapFallback(_, ges)
     end
     local card = self:findRenderedIndexCardAt(ges.pos.x, ges.pos.y, false)
     if card and card.code then
-        self:togglePickIndexCard(card.code)
+        local pos = nil
+        if self._idx_picked_code and self._idx_picked_code ~= card.code then
+            pos = self:getIndexCardInsertPosition(card.code, ges.pos.x)
+        end
+        self:togglePickIndexCard(card.code, pos)
         return true
     end
     return false
 end
-StockViewer.onIndexEditDoubleTapFallback = StockViewer.onIndexEditTapFallback
 
---- Move market index `from_code` directly to the grid slot occupied by `to_code` and persist.
-function StockViewer:reorderIndexCardTo(from_code, to_code)
+--- Insert market index `from_code` directly before or after `to_code` (shifting intervening cards) and persist.
+--- @param position string|nil "before" (default) or "after"
+function StockViewer:reorderIndexCardTo(from_code, to_code, position)
     if not from_code or not to_code or from_code == to_code then
         return false
     end
@@ -2152,7 +2275,23 @@ function StockViewer:reorderIndexCardTo(from_code, to_code)
     end
 
     local moved = table.remove(codes, from_idx)
-    table.insert(codes, to_idx, moved)
+    local target_idx = nil
+    for i, c in ipairs(codes) do
+        if c == to_code then
+            target_idx = i
+            break
+        end
+    end
+    if not target_idx then
+        return false
+    end
+
+    local insert_idx = (position == "after") and (target_idx + 1) or target_idx
+    if insert_idx == from_idx then
+        return false
+    end
+
+    table.insert(codes, insert_idx, moved)
     self.plugin:saveSelectedIndices(codes)
     if self.plugin and self.plugin.markSettingsModified then
         self.plugin:markSettingsModified()
@@ -2183,8 +2322,7 @@ function StockViewer:onHoldDragStart(_, ges)
         self._idx_drag_start_pos = { x = ges.pos.x, y = ges.pos.y }
         self._idx_drag_last_pos = { x = ges.pos.x, y = ges.pos.y }
         self._idx_picked_code = nil
-        local is_color = (Screen.isColorScreen and Screen:isColorScreen()) and true or false
-        self:rebuildAndRepaint(is_color and "ui" or "fast")
+        self:rebuildAndRepaint("ui")
         UIManager:forceRePaint()
         return true
     end
@@ -2201,7 +2339,7 @@ function StockViewer:onHoldDragStart(_, ges)
     self._drag_start_pos = { x = ges.pos.x, y = ges.pos.y }
     self._drag_last_pos = { x = ges.pos.x, y = ges.pos.y }
     self._picked_code = nil
-    self:rebuildAndRepaint("fast")
+    self:rebuildAndRepaint("ui")
     UIManager:forceRePaint()
     return true
 end
@@ -2253,14 +2391,21 @@ function StockViewer:onHoldDragEnd(_, ges)
         local target_card = drop_pos and self:findRenderedIndexCardAt(drop_pos.x, drop_pos.y, true) or nil
         if target_card and target_card.code and target_card.code ~= from_code then
             self._idx_picked_code = nil
-            self:reorderIndexCardTo(from_code, target_card.code)
+            local pos = self:getIndexCardInsertPosition(target_card.code, drop_pos.x)
+            local moved = self:reorderIndexCardTo(from_code, target_card.code, pos)
+            if not moved then
+                UIManager:nextTick(function()
+                    if self._closed then return end
+                    self:rebuildAndRepaint("ui")
+                    UIManager:forceRePaint()
+                end)
+            end
         else
-            -- Released on the same card: enter cross-screen 2-tap pick-and-drop mode (Kindle friendly!)
+            -- Released on the same card: enter cross-screen 2-tap pick-and-insert mode (Kindle friendly!)
             self._idx_picked_code = from_code
-            local is_color = (Screen.isColorScreen and Screen:isColorScreen()) and true or false
             UIManager:nextTick(function()
                 if self._closed then return end
-                self:rebuildAndRepaint(is_color and "ui" or "fast")
+                self:rebuildAndRepaint("ui")
                 UIManager:forceRePaint()
             end)
         end
@@ -2336,9 +2481,12 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert, order_idx)
     local is_picked = is_editing and (self._idx_picked_code == info.code)
     local is_moving = is_dragging or is_picked
 
-    local pad_h = Screen:scaleBySize(10)
-    local pad_v = Screen:scaleBySize(8)
-    local border_sz = is_moving and math.max(Size.border.thick, Screen:scaleBySize(3)) or Size.border.default
+    -- Keep outer card dimensions 100% pixel-identical when border thickens on selection (zero E-Ink shift!)
+    local base_border = Size.border.default
+    local border_sz = is_moving and math.max(Size.border.thick, Screen:scaleBySize(3)) or base_border
+    local b_delta = math.max(0, border_sz - base_border)
+    local pad_h = math.max(Screen:scaleBySize(2), Screen:scaleBySize(10) - b_delta)
+    local pad_v = math.max(Screen:scaleBySize(2), Screen:scaleBySize(8) - b_delta)
     local inner_w = card_w - pad_h * 2 - border_sz * 2
 
     local r_short = GlobalCatalog.REGION_SHORT[info.region] or info.region or ""
@@ -2359,17 +2507,9 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert, order_idx)
     local time_hint = ""
     local time_fg = Blitbuffer.COLOR_DARK_GRAY
     local time_bold = false
-    if is_dragging then
-        time_hint = "[拖曳中]"
-        time_fg = Blitbuffer.COLOR_BLACK
-        time_bold = true
-    elseif is_picked then
-        time_hint = "[點目標放置]"
-        time_fg = Blitbuffer.COLOR_BLACK
-        time_bold = true
-    elseif is_editing and order_idx then
+    if is_editing and order_idx then
         time_hint = "#" .. tostring(order_idx)
-        time_fg = Blitbuffer.COLOR_DARK_GRAY
+        time_fg = is_moving and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_DARK_GRAY
         time_bold = true
     elseif quote and quote.data_time and quote.data_time ~= "--" then
         time_hint = quote.data_time
@@ -2398,9 +2538,49 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert, order_idx)
         change = quote and quote.change or nil,
         bg_color = card_bg,
     }
+    local bottom_widget
+    if is_editing and self._idx_picked_code ~= nil and not is_picked then
+        local btn_w = math.min(Screen:scaleBySize(36), math.max(Screen:scaleBySize(26), math.floor(inner_w * 0.24)))
+        local btn_h = Screen:scaleBySize(26)
+        local mid_gap = math.max(Screen:scaleBySize(4), inner_w - btn_w * 2)
+        local top_gap = math.max(0, spark_h - btn_h)
+        local corners_overlay = VerticalGroup:new{
+            align = "left",
+            VerticalSpan:new{ width = top_gap },
+            HorizontalGroup:new{
+                align = "center",
+                InsertSlotButton:new{
+                    text = "←",
+                    width = btn_w,
+                    height = btn_h,
+                    show_parent = self,
+                    callback = function()
+                        self:togglePickIndexCard(info.code, "before")
+                    end,
+                },
+                HorizontalSpan:new{ width = mid_gap },
+                InsertSlotButton:new{
+                    text = "→",
+                    width = btn_w,
+                    height = btn_h,
+                    show_parent = self,
+                    callback = function()
+                        self:togglePickIndexCard(info.code, "after")
+                    end,
+                },
+            },
+        }
+        bottom_widget = OverlapGroup:new{
+            dimen = Geom:new{ w = inner_w, h = spark_h },
+            allow_mirroring = false,
+            mini_chart,
+            corners_overlay,
+        }
+    else
+        bottom_widget = mini_chart
+    end
 
-    local title_ratio = is_moving and 0.62 or 0.56
-    local title_w = math.floor(inner_w * title_ratio)
+    local title_w = math.floor(inner_w * 0.56)
     local time_w = inner_w - title_w
     local title_row = HorizontalGroup:new{
         align = "center",
@@ -2418,7 +2598,7 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert, order_idx)
             dimen = Geom:new{ w = time_w, h = Screen:scaleBySize(22) },
             TextWidget:new{
                 text = time_hint,
-                face = Font:getFace("cfont", is_moving and 11 or 10),
+                face = Font:getFace("cfont", 10),
                 bold = time_bold,
                 fgcolor = time_fg,
                 max_width = time_w,
@@ -2445,7 +2625,7 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert, order_idx)
             max_width = inner_w,
         },
         VerticalSpan:new{ width = Screen:scaleBySize(5) },
-        mini_chart,
+        bottom_widget,
     }
 
     local card_frame = FrameContainer:new{
@@ -2465,9 +2645,14 @@ function StockViewer:buildIndexCard(info, quote, card_w, has_alert, order_idx)
         content = card_frame,
         bg_color = card_bg,
         show_parent = self,
-        on_tap = function()
+        tap_allow_micro_swipe = is_editing,
+        on_tap = function(ges)
             if self.index_edit_mode then
-                self:togglePickIndexCard(info.code)
+                local pos = nil
+                if self._idx_picked_code and self._idx_picked_code ~= info.code and ges and ges.pos then
+                    pos = self:getIndexCardInsertPosition(info.code, ges.pos.x)
+                end
+                self:togglePickIndexCard(info.code, pos)
                 return
             end
             self:openStockDetail({
@@ -3314,12 +3499,12 @@ function StockViewer:buildUI()
             local hint_txt
             if self._idx_drag_code then
                 local d_info = GlobalCatalog.getIndexInfo(self._idx_drag_code)
-                hint_txt = string.format("拖曳「%s」中：放開手指即移至目標位置", d_info and d_info.name or self._idx_drag_code)
+                hint_txt = string.format("拖曳「%s」中：放開於目標卡片左／右側插入", d_info and d_info.name or self._idx_drag_code)
             elseif self._idx_picked_code then
                 local p_info = GlobalCatalog.getIndexInfo(self._idx_picked_code)
-                hint_txt = string.format("已選取「%s」：請點選目標大盤卡片放置（再點自己取消）", p_info and p_info.name or self._idx_picked_code)
+                hint_txt = string.format("已選「%s」：點目標左下「←」或右下「→」插入（再點自己取消）", p_info and p_info.name or self._idx_picked_code)
             else
-                hint_txt = "大盤排序中：長按拖曳卡片，或點選卡片→點目標位置移動；再點鉛筆完成"
+                hint_txt = "大盤排序中：點選卡片，再點目標左下「←」或右下「→」插入；再點鉛筆完成"
             end
             local b_pad_h = Screen:scaleBySize(8)
             local b_pad_v = Screen:scaleBySize(5)
